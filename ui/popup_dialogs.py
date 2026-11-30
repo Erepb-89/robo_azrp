@@ -63,7 +63,7 @@ class PopupDialogs:
     @classmethod
     def confirm_action(
         cls, question, icon, *, confirm_text, cancel_text,
-        title="Подтверждение", danger=False, parent=None,
+        title="Подтверждение", danger=False, parent=None, cancel_visible=True,
     ):
         """Показать универсальное подтверждение и вернуть результат QDialog."""
         dialog = QtWidgets.QDialog(cls._dialog_parent(parent))
@@ -77,6 +77,17 @@ class PopupDialogs:
         if danger:
             ui.confirmAcceptButton.setProperty("dialogAction", "danger")
         ui.confirmCancelButton.setFocus()
+        # AZRP: форма подтверждения также показывает результат сохранения журнала.
+        if not cancel_visible:
+            ui.confirmCancelButton.hide()
+            ui.confirmAcceptButton.setDefault(True)
+            ui.confirmAcceptButton.setFocus()
+            # Учитываем минимальную ширину текста после применения шрифтов QSS.
+            dialog.ensurePolished()
+            required_width = ui.rootLayout.minimumSize().width()
+            screen = (dialog.parentWidget() or dialog).screen()
+            available_width = screen.availableGeometry().width() - 32
+            dialog.setFixedWidth(max(dialog.minimumWidth(), min(required_width, available_width)))
         return cls._exec_dialog(dialog)
 
     @staticmethod

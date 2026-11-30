@@ -1,4 +1,8 @@
+# from collections import deque  # Буфер этапа 1 заменён журналом при запуске.
+from itertools import chain
+from threading import Thread
 from functools import partial
+from queue import Empty
 from typing import Dict
 
 from PyQt5 import QtCore, QtWidgets
@@ -12,6 +16,9 @@ from states_modes_errors import LastError, LAST_ERROR_RU
 
 
 PARTS_PER_SHELF = 8
+
+GUI_LOG_BATCH_SIZE = 100
+# GUI_LOG_BUFFER_SIZE = 2000  # Предел задан в таблицах JournalWindow.
 
 # Временный прямой доступ к инженерному экрану во всех режимах цикла.
 TEMPORARY_DIRECT_ENGINEER_ACCESS = True
@@ -51,9 +58,12 @@ CYCLE_STATE_TO_MODE = {
 }
 
 class MainOperWindow(QtWidgets.QMainWindow):
+    # AZRP: сигнал также передаёт признак неполного архива в _show_archive_result().
+    # _archive_finished = QtCore.pyqtSignal(object, str)
+    _archive_finished = QtCore.pyqtSignal(object, str, bool)
 
     def __init__(self, robot_controller, cmd_queue, command_handler,
-                 heartbeat=None, cmd_log_queue=None):
+                 heartbeat=None, cmd_log_queue=None, journal_manager=None):
         super().__init__()
         self.RobotController = robot_controller
         self.cmd_queue = cmd_queue
@@ -62,6 +72,9 @@ class MainOperWindow(QtWidgets.QMainWindow):
         self.Trajectories: Dict[str, dict] = {}
         self._heartbeat = heartbeat
         self._cmd_log_queue = cmd_log_queue  # очередь событий
+        # AZRP: записи передаются в JournalWindow, созданное при запуске в InitUI().
+        # self._gui_log_buffer = deque(maxlen=GUI_LOG_BUFFER_SIZE)
+        self._journal_manager = journal_manager
 
         self._last_error_val = 0
         self._last_cycle_state = None
@@ -69,6 +82,7 @@ class MainOperWindow(QtWidgets.QMainWindow):
 
         self.engineer_window = None
         self.journal_window = None
+        self._journal_source = None
         self.InitUI()
 
     def InitUI(self):
@@ -81,6 +95,7 @@ class MainOperWindow(QtWidgets.QMainWindow):
         self._screens = QtWidgets.QStackedWidget(self)
         self._screens.addWidget(self._operator_page)
         self.setCentralWidget(self._screens)
+        self._init_journal()
 
         self.clock_timer = QtCore.QTimer(self)
         self.clock_timer.timeout.connect(self.update_clock)
@@ -109,9 +124,31 @@ class MainOperWindow(QtWidgets.QMainWindow):
         self.set_cnc_status(2, "ready" if self.ui.cnc2CheckBox.isChecked() else "inactive")
         self._set_cycle_mode("ready")
 
+        # AZRP: окно оператора читает общую очередь при любой открытой странице.
+        self._gui_log_timer = QtCore.QTimer(self)
+        self._gui_log_timer.timeout.connect(self._drain_gui_log_queue)
+        if self._cmd_log_queue is not None:
+            self._gui_log_timer.start(100)
+
         self.StatusTimer = QtCore.QTimer(self)
         self.StatusTimer.timeout.connect(self._update_status)
         self.StatusTimer.start(500)
+
+    def _drain_gui_log_queue(self) -> None:
+        """Передаёт очередную порцию записей в уже созданное окно журнала."""
+        if self._cmd_log_queue is None:
+            return
+
+        entries = []
+        for _ in range(GUI_LOG_BATCH_SIZE):
+            try:
+                item = self._cmd_log_queue.get_nowait()
+            except Empty:
+                break
+            # AZRP: временное накопление этапа 1 заменено передачей порции в журнал.
+            # self._gui_log_buffer.append(item)
+            entries.append(item)
+        self._display_journal_entries(entries)
 
     def update_clock(self):
         now = QtCore.QDateTime.currentDateTime()
@@ -464,18 +501,92 @@ class MainOperWindow(QtWidgets.QMainWindow):
             eng_mode = self.RobotController.get_state_snapshot().engineer_mode
             print("engineer_mode", eng_mode)
 
-        self.engineer_window.showFullScreen()
-        self.engineer_window.raise_()
-        self.engineer_window.activateWindow()
+        self._screens.setCurrentWidget(self.engineer_window)
+
+    def _init_journal(self):
+        self.journal_window = JournalWindow(self)
+        self._screens.addWidget(self.journal_window)
+        self.journal_window.back_requested.connect(self._return_from_journal)
+        self.journal_window.shutdown_requested.connect(
+            partial(self.confirm_shutdown, parent=self.journal_window)
+        )
+        self.journal_window.save_requested.connect(self._save_journal)
+        self.journal_window.set_save_enabled(self._journal_manager is not None)
+        self._archive_finished.connect(self._show_archive_result)
+
+    def load_journal_history(self, history):
+        # В истории техническая ветка уже содержит экземпляры операторских событий.
+        self.journal_window.ensurePolished()
+        self._display_journal_entries(chain.from_iterable(history.values()), from_history=True)
+
+    def _display_journal_entries(self, entries, *, from_history=False):
+        journal = self.journal_window
+        with journal.batch_update():
+            for entry in entries:
+                kind = entry["kind"]
+                text, stamp = entry["text"], entry["timestamp"]
+                if kind == "process":
+                    journal.add_event(text, category=entry["source"], timestamp=stamp)
+                elif kind == "alert":
+                    level = entry["level"].lower()
+                    # AZRP: JournalWindow отображает исходный уровень critical.
+                    # journal.add_alert(entry["code"], text, "error" if level == "critical" else level, stamp)
+                    journal.add_alert(entry["code"], text, level, stamp)
+                if kind == "technical" or not from_history:
+                    journal.add_technical_entry(
+                        text, entry["level"], entry.get("logger_name", entry["source"]), stamp,
+                    )
+
+    def _save_journal(self):
+        self.journal_window.set_save_enabled(False)
+        try:
+            Thread(target=self._create_journal_archive, name="AZRPJournalArchive").start()
+        except RuntimeError as error:
+            self._show_archive_result(None, str(error))
+
+    def _create_journal_archive(self):
+        # AZRP: при успешном сохранении передаём признак неполной истории в GUI.
+        # try:
+        #     archive_path = self._journal_manager.create_archive()
+        # except Exception as error:
+        #     self._archive_finished.emit(None, str(error))
+        # else:
+        #     self._archive_finished.emit(archive_path, "")
+        try:
+            archive_path, incomplete = self._journal_manager.create_archive(with_status=True)
+        except Exception as error:
+            self._archive_finished.emit(None, str(error), False)
+        else:
+            self._archive_finished.emit(archive_path, "", incomplete)
+
+    # @QtCore.pyqtSlot(object, str)
+    # def _show_archive_result(self, path, error):
+    @QtCore.pyqtSlot(object, str, bool)
+    def _show_archive_result(self, path, error, incomplete=False):
+        self.journal_window.set_save_enabled(True)
+        if path is None:
+            text, title = f"Не удалось сохранить архив.\n{error}", "Ошибка сохранения"
+            icon = QtWidgets.QStyle.SP_MessageBoxCritical
+        elif incomplete:
+            text, title = f"Архив сохранён не полностью.\n{path.name}", "Предупреждение"
+            icon = QtWidgets.QStyle.SP_MessageBoxWarning
+        else:
+            text, title = f"Архив сохранён.\n{path.name}", "Журнал"
+            icon = QtWidgets.QStyle.SP_MessageBoxInformation
+        PopupDialogs.confirm_action(
+            text, self.style().standardIcon(icon), confirm_text="ОК", cancel_text="",
+            title=title, cancel_visible=False, parent=self.journal_window,
+        )
 
     def open_journal(self):
-        if self.journal_window is None:
-            self.journal_window = JournalWindow(self)
-            self._screens.addWidget(self.journal_window)
-            self.journal_window.back_requested.connect(self._return_from_journal)
-            self.journal_window.shutdown_requested.connect(
-                partial(self.confirm_shutdown, parent=self.journal_window)
-            )
+        # AZRP: отложенное создание заменено вызовом _init_journal() при запуске.
+        # if self.journal_window is None:
+        #     self.journal_window = JournalWindow(self)
+        #     self._screens.addWidget(self.journal_window)
+        #     self.journal_window.back_requested.connect(self._return_from_journal)
+        #     self.journal_window.shutdown_requested.connect(
+        #         partial(self.confirm_shutdown, parent=self.journal_window)
+        #     )
 
         current = self._screens.currentWidget()
         if current is not self.journal_window:

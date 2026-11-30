@@ -386,35 +386,40 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
+        # AZRP: чтение и форматирование сообщений из gui_log_queue отключены в старом окне.
+        # Очередь теперь читает только MainOperWindow._drain_gui_log_queue()
+        # в ui/main_window.py, чтобы окна не конкурировали за сообщения.
+        #
+        # Старая реализация:
         # Команды из очереди (синий цвет, префикс [ЦИКЛ])
-        try:
-            if self._cmd_log_queue is not None:
-                while not self._cmd_log_queue.empty():
-                    item = self._cmd_log_queue.get_nowait()
-                    if isinstance(item, tuple) and len(item) >= 3:
-                        levelno, name, msg = item[0], item[1], item[2]
-                    elif isinstance(item, tuple) and len(item) == 2:
-                        levelno, msg = item
-                        name = ""
-                    else:
-                        levelno, name, msg = logging.INFO, "", str(item)
-
-                    if levelno >= logging.ERROR:
-                        icon, color = "✗", LOG_COLOR_ERROR
-                    elif levelno >= logging.WARNING:
-                        icon, color = "!", LOG_COLOR_STOP
-                    else:
-                        icon, color = "•", LOG_COLOR_CMD
-
-                    if str(name).startswith("robopro.gui.pallet"):
-                        prefix = "[ПАЛЛЕТ]"
-                    elif str(name).startswith("robopro.gui"):
-                        prefix = "[ЦИКЛ]"
-                    else:
-                        prefix = "[СИСТЕМА]"
-                    self._add_log_entry(f"{prefix}  {msg}", icon, color)
-        except Exception:
-            pass
+        # try:
+        #     if self._cmd_log_queue is not None:
+        #         while not self._cmd_log_queue.empty():
+        #             item = self._cmd_log_queue.get_nowait()
+        #             if isinstance(item, tuple) and len(item) >= 3:
+        #                 levelno, name, msg = item[0], item[1], item[2]
+        #             elif isinstance(item, tuple) and len(item) == 2:
+        #                 levelno, msg = item
+        #                 name = ""
+        #             else:
+        #                 levelno, name, msg = logging.INFO, "", str(item)
+        #
+        #             if levelno >= logging.ERROR:
+        #                 icon, color = "✗", LOG_COLOR_ERROR
+        #             elif levelno >= logging.WARNING:
+        #                 icon, color = "!", LOG_COLOR_STOP
+        #             else:
+        #                 icon, color = "•", LOG_COLOR_CMD
+        #
+        #             if str(name).startswith("robopro.gui.pallet"):
+        #                 prefix = "[ПАЛЛЕТ]"
+        #             elif str(name).startswith("robopro.gui"):
+        #                 prefix = "[ЦИКЛ]"
+        #             else:
+        #                 prefix = "[СИСТЕМА]"
+        #             self._add_log_entry(f"{prefix}  {msg}", icon, color)
+        # except Exception:
+        #     pass
 
         try:
             self._update_cycle_panel()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime
 from functools import partial
 
@@ -13,6 +14,7 @@ ALERT_LEVEL_LABELS = {
     "info": "Информация",
     "warning": "Предупреждение",
     "error": "Ошибка",
+    "critical": "Критическая ошибка",
 }
 
 
@@ -32,6 +34,7 @@ def _entry_palette_property(category):
 class JournalWindow(QtWidgets.QMainWindow):
     shutdown_requested = QtCore.pyqtSignal()
     back_requested = QtCore.pyqtSignal()
+    save_requested = QtCore.pyqtSignal()
     _entry_requested = QtCore.pyqtSignal(str, tuple, str, tuple)
 
     operatorEntryColors = _entry_palette_property("operator")
@@ -41,11 +44,13 @@ class JournalWindow(QtWidgets.QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent, QtCore.Qt.Window | QtCore.Qt.FramelessWindowHint)
         self._entry_brushes = {}
+        self._batch_entries = None
         self.ui = Ui_JournalWindow()
         self.ui.setupUi(self)
         self.ensurePolished()
         self.ui.powerOffButton.clicked.connect(self.shutdown_requested)
         self.ui.exitButton.clicked.connect(self.back_requested)
+        self.ui.saveButton.clicked.connect(self.save_requested)
         self.ui.journalTabs.setFocus(QtCore.Qt.OtherFocusReason)
 
         self._tables = {
@@ -97,7 +102,10 @@ class JournalWindow(QtWidgets.QMainWindow):
         if severity not in ALERT_LEVEL_LABELS:
             severity = "warning"
         level = ALERT_LEVEL_LABELS[severity]
-        self._entry_requested.emit("alerts", (stamp, level, code, text), severity, (1, 2))
+        # AZRP: critical сохраняет отдельную подпись и использует палитру error.
+        # self._entry_requested.emit("alerts", (stamp, level, code, text), severity, (1, 2))
+        category = "error" if severity == "critical" else severity
+        self._entry_requested.emit("alerts", (stamp, level, code, text), category, (1, 2))
 
     @QtCore.pyqtSlot(str)
     @QtCore.pyqtSlot(str, str)
@@ -120,25 +128,78 @@ class JournalWindow(QtWidgets.QMainWindow):
 
     @QtCore.pyqtSlot(str, tuple, str, tuple)
     def _insert_entry(self, name, values, category, accent_columns):
+        # AZRP: одиночная вставка заменена пакетной _insert_entries(), чтобы
+        # обновлять раскладку и прокрутку один раз на вкладку за порцию.
+        # table = self._tables[name]
+        # scrollbar = table.verticalScrollBar()
+        # previous_scroll = scrollbar.value()
+        # brushes = self._entry_brushes.get(category)
+        # table.insertRow(0)
+        # for column, value in enumerate(values):
+        #     item = QtWidgets.QTableWidgetItem(value)
+        #     item.setFlags(QtCore.Qt.ItemIsEnabled)
+        #     if brushes and column in accent_columns:
+        #         item.setForeground(brushes[0])
+        #         item.setBackground(brushes[1])
+        #     table.setItem(0, column, item)
+        #
+        # if table.rowCount() > MAX_JOURNAL_ROWS:
+        #     table.removeRow(MAX_JOURNAL_ROWS)
+        # table.resizeRowToContents(0)
+        # table.updateGeometries()
+        # # При просмотре истории компенсируем высоту вставленной строки.
+        # scrollbar.setValue(previous_scroll + table.rowHeight(0) if previous_scroll else 0)
+
+        entry = (values, category, accent_columns)
+        if self._batch_entries is None:
+            self._insert_entries(name, (entry,))
+        else:
+            self._batch_entries.setdefault(name, []).append(entry)
+
+    def set_save_enabled(self, enabled):
+        self.ui.saveButton.setEnabled(enabled)
+
+    @contextmanager
+    def batch_update(self):
+        """Собирает записи одного вызова в порядке от старых к новым."""
+        self._batch_entries = {}
+        try:
+            yield
+        finally:
+            entries, self._batch_entries = self._batch_entries, None
+            for name, rows in entries.items():
+                self._insert_entries(name, rows)
+
+    def _insert_entries(self, name, entries):
         table = self._tables[name]
         scrollbar = table.verticalScrollBar()
         previous_scroll = scrollbar.value()
-        brushes = self._entry_brushes.get(category)
-        table.insertRow(0)
-        for column, value in enumerate(values):
-            item = QtWidgets.QTableWidgetItem(value)
-            item.setFlags(QtCore.Qt.ItemIsEnabled)
-            if brushes and column in accent_columns:
-                item.setForeground(brushes[0])
-                item.setBackground(brushes[1])
-            table.setItem(0, column, item)
+        was_enabled = table.updatesEnabled()
+        table.setUpdatesEnabled(False)
+        try:
+            table.model().insertRows(0, len(entries))
+            for row, (values, category, accent_columns) in enumerate(reversed(entries)):
+                brushes = self._entry_brushes.get(category)
+                for column, value in enumerate(values):
+                    item = QtWidgets.QTableWidgetItem(value)
+                    item.setFlags(QtCore.Qt.ItemIsEnabled)
+                    if brushes and column in accent_columns:
+                        item.setForeground(brushes[0])
+                        item.setBackground(brushes[1])
+                    table.setItem(row, column, item)
 
-        if table.rowCount() > MAX_JOURNAL_ROWS:
-            table.removeRow(MAX_JOURNAL_ROWS)
-        table.resizeRowToContents(0)
-        table.updateGeometries()
-        # При просмотре истории компенсируем высоту вставленной строки.
-        scrollbar.setValue(previous_scroll + table.rowHeight(0) if previous_scroll else 0)
+            if table.rowCount() > MAX_JOURNAL_ROWS:
+                table.setRowCount(MAX_JOURNAL_ROWS)
+            new_rows = min(len(entries), MAX_JOURNAL_ROWS)
+            for row in range(new_rows):
+                table.resizeRowToContents(row)
+            table.updateGeometries()
+            if previous_scroll:
+                scrollbar.setValue(previous_scroll + sum(table.rowHeight(row) for row in range(new_rows)))
+            else:
+                scrollbar.setValue(0)
+        finally:
+            table.setUpdatesEnabled(was_enabled)
 
     def _configure_table(self, table, column_widths):
         header = table.horizontalHeader()
