@@ -26,7 +26,16 @@ GRIPPER_1_DO_INDEX = int(DO.G1_Clamp)  # 13
 GRIPPER_2_DO_INDEX = int(DO.G2_Clamp)  # 14
 START_STOP_DI = int(DIModbus.START_STOP)  # 0 (Reallab Modbus)
 PAUSE_DI_INDEX = None  # DI1 теперь M1_DoorOpenSQ — пауза с этого входа снята
-LOG_PATH = BASE_DIR / "robopro.log"
+# AZRP: старый путь сохранён для справки. JournalManager использует каталог journal.
+# LOG_PATH = BASE_DIR / "robopro.log"
+JOURNAL_DIR = BASE_DIR / "journal"
+LOG_PATH = JOURNAL_DIR / "robopro.log"
+OPERATOR_LOG_PATH = JOURNAL_DIR / "operator.log"
+ARCHIVE_DIR = JOURNAL_DIR / "archives"
+JOURNAL_MAX_BYTES = 2_000_000
+JOURNAL_BACKUP_COUNT = 3
+JOURNAL_GUI_QUEUE_SIZE = 2000
+JOURNAL_HISTORY_LIMIT = 200
 
 # ── Тайм-ауты и задержки авто-цикла ──────────────────────────────────────────
 MAX_D_SEC = 30.0  # counter > max_d  — ожидание двери

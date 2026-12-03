@@ -44,7 +44,14 @@ def create_robot_api(robot_ip: str, logger, use_sim: bool = USE_SIM):
         logger.info("SIM mode: using SimRobotApi")
         return SimRobotApi()
     logger.info(f"Connecting to robot at {robot_ip}")
-    return RobotApi(robot_ip, show_std_traceback=True)
+    # AZRP: вместо самостоятельного логгера API используем ветку общего журнала.
+    # Настройка родителя robopro выполняется в JournalManager (journal_manager.py).
+    # return RobotApi(robot_ip, show_std_traceback=True)
+    return RobotApi(
+        robot_ip,
+        show_std_traceback=True,
+        logger=logger.getChild("api"),
+    )
 
 
 @dataclass
@@ -529,11 +536,12 @@ class TelemetryMonitor:
 class RobotController:
     """Главный контроллер робота"""
 
-    def __init__(self, robot_ip: str, cmd_queue: Queue,
-                 logger, heartbeat_cb=None):
+    def __init__(self, robot_ip: str, cmd_queue: Queue, logger, heartbeat_cb=None,
+                 *, status_manager=None, journal_manager=None):
         self.koeff = 1  # speed coefficient
         self.log = logger
         self.gui_log = logger.getChild("gui")
+        self.motion_log = logger.getChild("motion")
         self.cmd_queue = cmd_queue
         self.stop_event = threading.Event()
         self._heartbeat_cb = heartbeat_cb
@@ -544,10 +552,12 @@ class RobotController:
             self.Robot = create_robot_api(robot_ip, logger)
         except VersionError as e:
             self.log.critical(f"Robot API version mismatch: {e}")
+            self._register_api_init_error(status_manager, journal_manager)
             raise
         except Exception as e:
             self.log.critical(f"Robot API init failed: {e}")
             self.Robot = None
+            self._register_api_init_error(status_manager, journal_manager)
 
         # Компоненты
         self.state = StateManager()
@@ -565,7 +575,9 @@ class RobotController:
 
         self.ModbusRTUHandler = ModbusRTUManager(rc=self,
                                                  logger=self.log,
-                                                 heartbeat_cb=heartbeat_cb)
+                                                 heartbeat_cb=heartbeat_cb,
+                                                 status_manager=status_manager,
+                                                 journal_manager=journal_manager)
         self.ModbusRTUHandlerThread = threading.Thread(
             target=self.ModbusRTUHandler.run_sync_client,
             name="ModbusRTUHandlerThread", daemon=True)
@@ -600,6 +612,18 @@ class RobotController:
         self.led_state = LedStateController(
             self, self.Blinker, self.log, interval=LED_POLL_SEC)
         self.led_state.start()
+
+    def _register_api_init_error(self, status_manager, journal_manager):
+        if status_manager is None:
+            return
+
+        code = "E-001"
+        try:
+            if status_manager.activate_error(code) and journal_manager is not None:
+                title = status_manager.get_catalog()[code]["title"]
+                journal_manager.log_alert(code, title, severity="critical", source="robot_api")
+        except Exception:
+            self.log.exception("Не удалось зарегистрировать пользовательскую ошибку E-001")
 
     # ---------- Публичные методы (используемые извне) ----------
 
@@ -830,25 +854,36 @@ class RobotController:
         joint_pose = self.data.get_joint_pose(point_name)
         params = self.data.get_move_params(point_name)
 
-        if motion == 'joint':
+        is_joint = motion == 'joint'
+        if is_joint:
+            speed = params['speed'] * self.koeff
+            target = tuple(joint_pose)
             self.mc.add_waypoint_joint(
                 joint_pose,
-                params['speed'] * self.koeff,
+                speed,
                 params['accel'],
                 params['blend']
             )
+            message = "MOVE %s JOINT [%.2f,%.2f,%.2f,%.2f,%.2f,%.2f] V=%.15g"
         else:
+            speed = params['speed'] / 100 * self.koeff
+            target = tuple(tcp_pose)
             self.mc.add_waypoint_line(
                 tcp_pose,
-                params['speed'] / 100 * self.koeff,
+                speed,
                 params['accel'] / 100,
                 params['blend'] / 100
             )
+            message = "MOVE %s LINE [%.3f,%.3f,%.3f,%.2f,%.2f,%.2f] V=%.15g"
 
         # self.Robot.motion.mode.set(MotionMode.move)
         self.Robot.motion.mode.set("move")
         self.state.update(mode='move', last_command=f"MoveToPoint:{point_name}")
-        self.log.info(f"Moving to point '{point_name}'")
+        # AZRP: прежнее сообщение заменено записью с параметрами передачи.
+        # self.log.info(f"Moving to point '{point_name}'")
+        if not is_joint:
+            speed = self.mc.normalize_ratio(speed)
+        self.motion_log.info(message, point_name, *target, speed)
 
     def execute_trajectory(self, trajectory: RobotTrajectories) -> bool:
         """

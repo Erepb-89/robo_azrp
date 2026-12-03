@@ -9,6 +9,7 @@ from .ui_engineer_window import Ui_EngineerWindow
 
 from led_control import LedPattern
 from io_map import DO, DISim, SIM_DI
+from system_status import SystemStatusManager
 
 INPUT_SIGNALS = (
     # DI
@@ -305,6 +306,20 @@ class EngineerWindow(QMainWindow):
             table.setCellWidget(row, 0, mode)
 
     def setup_alert_simulation_tables(self):
+        catalog = SystemStatusManager.get_catalog()
+        for severity, table in (
+            ("error", self.ui.errorSimulationTable),
+            ("warning", self.ui.warningSimulationTable),
+        ):
+            rows = [(code, entry["title"]) for code, entry in catalog.items()
+                    if entry["type"] == severity]
+            table.setRowCount(len(rows))
+            for row, (code, title) in enumerate(rows):
+                item = QtWidgets.QTableWidgetItem(f"{code} — {title}")
+                item.setFlags(QtCore.Qt.ItemIsSelectable | QtCore.Qt.ItemIsEnabled)
+                item.setData(QtCore.Qt.UserRole, code)
+                table.setItem(row, 0, item)
+
         self.ui.errorSimulationTable.itemClicked.connect(
             partial(self.open_simulated_alert, "error")
         )
@@ -313,7 +328,9 @@ class EngineerWindow(QMainWindow):
         )
 
     def open_simulated_alert(self, severity, item):
-        code = item.text().partition(" — ")[0]
+        # AZRP: код теперь хранится отдельно от подписи в Qt.UserRole.
+        # code = item.text().partition(" — ")[0]
+        code = item.data(QtCore.Qt.UserRole)
         self.alert_requested.emit(severity, code)
 
     @staticmethod

@@ -2,6 +2,8 @@ from pathlib import Path
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
+from system_status import SystemStatusManager
+
 from .ui_alert_dialog import Ui_AlertDialog
 from .ui_confirm_dialog import Ui_ConfirmDialog
 from .ui_login import Ui_LoginDialog
@@ -18,10 +20,11 @@ ALERT_TITLES = {
     "warning": "Предупреждение",
 }
 
-ALERT_RECOMMENDATIONS = {
-    ("error", "E-TEST"): "Тестовое сообщение об ошибке.",
-    ("warning", "W-TEST"): "Тестовое предупреждение.",
-}
+# AZRP: названия и рекомендации E-001/W-001 берём из SystemStatusManager.
+# ALERT_RECOMMENDATIONS = {
+#     ("error", "E-TEST"): "Тестовое сообщение об ошибке.",
+#     ("warning", "W-TEST"): "Тестовое предупреждение.",
+# }
 
 
 class PopupDialogs:
@@ -30,15 +33,27 @@ class PopupDialogs:
     @classmethod
     def show_alert(cls, severity, code, *, parent=None):
         """Вернуть QDialog.Accepted для «ОК» или QDialog.Rejected для «Стоп»."""
-        title = ALERT_TITLES.get(severity)
-        if title is None:
-            raise ValueError("Тип сообщения должен быть 'error' или 'warning'")
-
         code = str(code)
-        recommendations = ALERT_RECOMMENDATIONS.get(
-            (severity, code), "Для этого кода пока нет рекомендаций."
-        )
-        dialog = AlertDialog(severity, title, code, recommendations, cls._dialog_parent(parent))
+        entry = SystemStatusManager.get_catalog().get(code)
+        if entry is not None:
+            severity = entry["type"]
+            title = entry["title"]
+            recommendations = entry["recommendation"]
+        else:
+            # Сохраняем обычный диалог для вызовов с другими кодами.
+            title = ALERT_TITLES.get(severity)
+            if title is None:
+                raise ValueError("Тип сообщения должен быть 'error' или 'warning'")
+            # recommendations = ALERT_RECOMMENDATIONS.get(
+            #     (severity, code), "Для этого кода пока нет рекомендаций."
+            # )
+            recommendations = "Для этого кода пока нет рекомендаций."
+
+        dialog = AlertDialog(severity, title, code, recommendations or "", cls._dialog_parent(parent))
+        if recommendations is None:
+            dialog.ui.alertRecommendations.hide()
+        if entry is not None and entry["requires_acknowledgement"]:
+            dialog.ui.alertStopButton.hide()
         return cls._exec_dialog(dialog)
 
     @classmethod
@@ -63,7 +78,7 @@ class PopupDialogs:
     @classmethod
     def confirm_action(
         cls, question, icon, *, confirm_text, cancel_text,
-        title="Подтверждение", danger=False, parent=None,
+        title="Подтверждение", danger=False, parent=None, cancel_visible=True,
     ):
         """Показать универсальное подтверждение и вернуть результат QDialog."""
         dialog = QtWidgets.QDialog(cls._dialog_parent(parent))
@@ -77,6 +92,17 @@ class PopupDialogs:
         if danger:
             ui.confirmAcceptButton.setProperty("dialogAction", "danger")
         ui.confirmCancelButton.setFocus()
+        # AZRP: форма подтверждения также показывает результат сохранения журнала.
+        if not cancel_visible:
+            ui.confirmCancelButton.hide()
+            ui.confirmAcceptButton.setDefault(True)
+            ui.confirmAcceptButton.setFocus()
+            # Учитываем минимальную ширину текста после применения шрифтов QSS.
+            dialog.ensurePolished()
+            required_width = ui.rootLayout.minimumSize().width()
+            screen = (dialog.parentWidget() or dialog).screen()
+            available_width = screen.availableGeometry().width() - 32
+            dialog.setFixedWidth(max(dialog.minimumWidth(), min(required_width, available_width)))
         return cls._exec_dialog(dialog)
 
     @staticmethod

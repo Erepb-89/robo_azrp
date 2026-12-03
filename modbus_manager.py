@@ -63,10 +63,12 @@ class ModbusTCPManager:
 
 
 class ModbusRTUManager:
-    def __init__(self, rc, logger, heartbeat_cb=None):
+    def __init__(self, rc, logger, heartbeat_cb=None, *, status_manager=None, journal_manager=None):
         self.rc = rc
         self.logger = logger
         self.heartbeat_cb = heartbeat_cb
+        self._status_manager = status_manager
+        self._journal_manager = journal_manager
         self.stop_event = threading.Event()
         # Создаем объект клиента
         self.client = ModbusSerialClient(framer=FramerType.RTU,
@@ -79,11 +81,17 @@ class ModbusRTUManager:
                                          timeout=0.5)
 
     def run_sync_client(self):
+        connecting = True
         try:
-            if not self.client.connect():
+            # Отмечаем границу первоначального подключения для W-001.
+            # if not self.client.connect():
+            connected = bool(self.client.connect())
+            connecting = False
+            if not connected:
                 self.logger.error("Не удалось открыть Modbus RTU")
                 self.rc.message("Не удалось открыть Modbus RTU (LED-подсветка)",
                                 'error')
+                self._register_led_connection_warning()
                 return
             print("Соединение открыто")
             while not self.stop_event.wait(1.0):
@@ -96,13 +104,29 @@ class ModbusRTUManager:
             self.logger.error(f"Ошибка Modbus RTU: {e}")
             self.rc.message("Ошибка Modbus RTU (LED-подсветка)",
                             'error')
+            if connecting:
+                self._register_led_connection_warning()
         except Exception as e:
             self.logger.error(f"Ошибка Modbus RTU: {e}")
             self.rc.message("Ошибка Modbus RTU (LED-подсветка)",
                             'error')
+            if connecting:
+                self._register_led_connection_warning()
         finally:
             self.client.close()
             print("Соединение закрыто")
+
+    def _register_led_connection_warning(self):
+        if self._status_manager is None:
+            return
+
+        code = "W-001"
+        try:
+            if self._status_manager.register_warning(code) and self._journal_manager is not None:
+                title = self._status_manager.get_catalog()[code]["title"]
+                self._journal_manager.log_alert(code, title, severity="warning", source="modbus_rtu")
+        except Exception:
+            self.logger.exception("Не удалось зарегистрировать пользовательское предупреждение W-001")
 
     def stop(self) -> None:
         self.stop_event.set()
