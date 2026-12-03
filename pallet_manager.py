@@ -10,19 +10,20 @@
 пропускаются. При "strict": True отсутствие параметров/точек = ошибка
 """
 import threading
+import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Dict, Optional, Tuple
 
 from config import MAX_G_SEC
-from io_map import GRIPPER_DI
+from io_map import GRIPPER_DI, DI, SIM_DI
 from pallet_cfg import PALLET_CFG
 from pallet_errors import SHELF_ERROR_RU, ShelfError
 from shelf_io import shelf_opened_di, shelf_closed_di
 from shelf_motion import (
     jog_until_di,
     move_linear_pose_sync,
-    move_to_named_point_sync,
+    move_to_named_point_sync, move_joint_pose_sync,
 )
 from states_modes_errors import Result
 
@@ -59,7 +60,7 @@ class Cell:
 class PalletManager:
     """Полки, ячейки и операции съёма/укладки поверх RobotController"""
 
-    def __init__(self, rc, logger, cfg: Optional[dict] = None):
+    def __init__(self, rc, logger, shelf, cfg: Optional[dict] = None):
         self.rc = rc
         self.log = logger
         self.cfg = cfg or PALLET_CFG
@@ -68,7 +69,8 @@ class PalletManager:
         self.cols = int(self.cfg.get("cols", 4))
 
         self._lock = threading.RLock()
-        self.shelf_idx = 0
+        self.shelf_idx = shelf # commissioning
+
         self._open_shelf: Optional[int] = None
         self.cells: Dict[Tuple[int, int, int], Cell] = {}
         for shelf in self.shelves:
@@ -76,6 +78,8 @@ class PalletManager:
                 for col in range(self.cols):
                     addr = CellAddr(shelf, row, col)
                     self.cells[(shelf, row, col)] = Cell(addr)
+
+        self.geometry_calc()
 
     # ── состояние ────────────────────────────────────────────────────────────
 
@@ -85,7 +89,8 @@ class PalletManager:
 
     @property
     def current_shelf(self) -> int:
-        return self.shelves[self.shelf_idx]
+        print('shelf_idx', self.shelf_idx)
+        return self.shelves[self.shelf_idx - 1]
 
     @property
     def open_shelf(self) -> Optional[int]:
@@ -198,43 +203,76 @@ class PalletManager:
             return Result.Error
         return Result.NoError
 
+    def geometry_calc(self):
+        """"""
+        self.first = self.rc.data.get_tcp_pose(self.cfg["first"])
+        self.second = self.rc.data.get_tcp_pose(self.cfg["second"])
+        self.third = self.rc.data.get_tcp_pose(self.cfg["third"])
+        self.dx_x = (self.third[0] - self.first[0]) / 3
+        self.dx_y = (self.third[1] - self.first[1]) / 3
+        self.dy_x = self.second[0] - self.first[0]
+        self.dy_y = self.second[1] - self.first[1]
+
     def cell_pose(self, addr: CellAddr):
         """Поза ячейки = first + (col*pitch_x, y, shelf_dz)"""
-        first = self.rc.data.get_tcp_pose(self.cfg["first"])
-        second = self.rc.data.get_tcp_pose(self.cfg["second"])
-        third = self.rc.data.get_tcp_pose(self.cfg["third"])
-        pitch_y = (third[1] - first[1]) / 3
-
-        dy = addr.col * float(pitch_y)
-        x = first[0] if addr.row == 0 else second[0]
+        x = self.first[0] + self.dx_x * addr.col + self.dy_x * addr.row
+        y = self.first[1] + self.dx_y * addr.col + self.dy_y * addr.row
         dz = float(self.cfg["shelf_dz"][addr.shelf])
-        return (x, first[1] + dy, first[2] + dz,
-                first[3], first[4], first[5])
+        return (x, y, self.first[2] + dz,
+                self.first[3], self.first[4], self.first[5])
 
     def approach_pose(self, addr: CellAddr):
         pose = self.cell_pose(addr)
         dz = float(self.cfg["cell_approach_dz"])
+        print(pose[0], pose[1], pose[2] + dz)
         return (pose[0], pose[1], pose[2] + dz, pose[3], pose[4], pose[5])
+
+    def mid_pose(self, addr: CellAddr):
+        pose = self.cell_pose(addr)
+        cell_mid_x = pose[0] + self.dy_x * 0.1
+        cell_mid_y = pose[1] + self.dy_y * 0.1
+
+        dz = float(self.cfg["cell_mid_dz"])
+        print(cell_mid_x, cell_mid_y, pose[2] + dz)
+        return (cell_mid_x, cell_mid_y, pose[2] + dz, pose[3], pose[4], pose[5])
 
     def dwell_pose(self, addr: CellAddr):
         pose = self.cell_pose(addr)
         dz = float(self.cfg.get("cell_dwell_dz") or 0.0)
+        if 'C1' in pose:
+            dz = float(self.cfg["cell_approach_dz"] + self.cfg.get("z_koeff", 0.0))
+        print(pose[0], pose[1], pose[2] + dz)
         return (pose[0], pose[1], pose[2] + dz, pose[3], pose[4], pose[5])
 
     def move_to_cell(self, addr: CellAddr, abort=None) -> bool:
-        speed = float(self.cfg.get("cell_speed", 0.1))
-        accel = float(self.cfg.get("cell_accel", 0.1))
+        speed = float(self.cfg.get("cell_speed", 1.0))
+        accel = float(self.cfg.get("cell_accel", 1.0))
         blend = float(self.cfg.get("cell_blend", 0.0))
+        print('cell', self.dwell_pose(addr))
+        print('approach_pose', self.approach_pose(addr))
+
+        if not move_to_named_point_sync(self.rc, 'test_point_2',
+                                     'joint', abort):
+            return False
+        print('2 moving to point approach_pose')
         if not move_linear_pose_sync(self.rc, self.approach_pose(addr),
                                      speed, accel, blend, abort):
             return False
+        print('3 moving to point mid_pose')
+        if not move_linear_pose_sync(self.rc, self.mid_pose(addr),
+                                     speed, accel, blend, abort):
+            return False
+        print('4 moving to point dwell_pose')
         return move_linear_pose_sync(self.rc, self.dwell_pose(addr),
                                      speed, accel, blend, abort)
 
     def retreat_from_cell(self, addr: CellAddr, abort=None) -> bool:
-        speed = float(self.cfg.get("cell_speed", 0.1))
-        accel = float(self.cfg.get("cell_accel", 0.1))
+        speed = float(self.cfg.get("cell_speed", 0.8))
+        accel = float(self.cfg.get("cell_accel", 0.8))
         blend = float(self.cfg.get("cell_blend", 0.0))
+        if not move_linear_pose_sync(self.rc, self.mid_pose(addr),
+                                     speed, accel, blend, abort):
+            return False
         return move_linear_pose_sync(self.rc, self.approach_pose(addr),
                                      speed, accel, blend, abort)
 
@@ -260,14 +298,30 @@ class PalletManager:
         with self._lock:
             return self.cells.get(key)
 
+    def set_tcp1(self):
+        try:
+            self.rc.tool.set((0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+        except Exception as e:
+            print(e)
+
+    def set_tcp2(self):
+        try:
+            self.rc.tool.set((-22.8, 175.1, 150.5, 0.0, 0.0, 0.0))
+        except Exception as e:
+            print(e)
+
     def depalletizing(self, addr, machine=None, abort=None) -> Result:
         """Взять заготовку из ячейки (гриппер 1)"""
+        print('depalletizing cell', addr)
+
         cell = self.get_cell(addr)
         if cell is None:
+            print(f'Паллет: неверный адрес {addr}')
             self.rc.message(f"Паллет: неверный адрес {addr}", 'error',
                             source='gui.pallet')
             return Result.Error
         if cell.state != CellState.Raw:
+            print(f'Паллет: ячейка {addr} без заготовки')
             self.rc.message(f"Паллет: ячейка {addr} без заготовки"
                             f"(состояние {cell.state.name})",
                             'warning', source='gui.pallet')
@@ -277,11 +331,20 @@ class PalletManager:
             if self.geometry_fail() != Result.NoError:
                 return Result.Error
         else:
+            print(f'depalletizing.move_to_cell {addr}')
+
+            # self.set_tcp2()
+
+            self.gripper(1, True)
+            self.gripper(2, True)
             if not self.move_to_cell(addr, abort):
+                self.rc.pause_auto_cycle()
                 return Result.Error
-            if self.gripper(1, True, abort) != Result.NoError:
+            if self.gripper(1, False, abort) != Result.NoError:
                 return Result.Error
+            time.sleep(1)
             if not self.retreat_from_cell(addr, abort):
+                self.rc.pause_auto_cycle()
                 return Result.Error
 
         with self._lock:
@@ -312,7 +375,7 @@ class PalletManager:
         else:
             if not self.move_to_cell(addr, abort):
                 return Result.Error
-            if self.gripper(2, False, abort) != Result.NoError:
+            if self.gripper(2, True, abort) != Result.NoError:
                 return Result.Error
             if not self.retreat_from_cell(addr, abort):
                 return Result.Error
@@ -338,20 +401,28 @@ class PalletManager:
         with self._lock:
             if self.shelf_empty():
                 if self.all_shelves_done():
+                    print('all_shelves_done')
                     return Result.NoError
                 if self.in_flight() > 0:
+                    print('in_flight() > 0')
                     self._error(ShelfError.SwitchInFlight)
                     return Result.Error
                 if self.switch_to_next(abort) != Result.NoError:
+                    print('switch_to_next shell')
                     return Result.Error
+            print('ensure_current_shelf_open')
             return self.ensure_current_shelf_open(abort)
 
     def ensure_current_shelf_open(self, abort=None) -> Result:
         """Выдвинуть текущую полку, если она ещё не выдвинута"""
-        with self._lock:
+        with (self._lock):
+            print("current_shelf", self.current_shelf)
             shelf = self.current_shelf
-            if self._open_shelf == shelf:
+            shelf_sensor = f"S{shelf}_Opened"
+            print(shelf_sensor)
+            if self.rc.io.get_di(getattr(DI, shelf_sensor) == True) or getattr(SIM_DI, f'{shelf_sensor}_SIM') == True:
                 return Result.NoError
+            print('open_shelf_for', shelf)
             return self.open_shelf_for(shelf, abort)
 
     def switch_to_next(self, abort=None) -> Result:
@@ -450,27 +521,28 @@ class PalletManager:
 
         # push = self.push_params(shelf)
         hook = self.hook_params(shelf)
-        if not move_to_named_point_sync(self.rc, hook["retreat"], 'line', abort):
-            self.rc.pause_auto_cycle()
-            return Result.Error
-        if not move_to_named_point_sync(self.rc, hook["engage_out"], 'line', abort):
-            self.rc.pause_auto_cycle()
-            return Result.Error
-        if not move_to_named_point_sync(self.rc, hook["shelf_out"], 'line', abort):
-            self.rc.pause_auto_cycle()
-            return Result.Error
-        if not move_to_named_point_sync(self.rc, hook["engage"], 'line', abort):
-            self.rc.pause_auto_cycle()
-            return Result.Error
-        if not move_to_named_point_sync(self.rc, hook["before_engage"],'line', abort):
+        if not move_to_named_point_sync(self.rc, hook["approach"], 'line', abort):
             self.rc.pause_auto_cycle()
             return Result.Error
         if not move_to_named_point_sync(self.rc, hook["after_approach"],'line', abort):
             self.rc.pause_auto_cycle()
             return Result.Error
-        if not move_to_named_point_sync(self.rc, hook["approach"], 'line', abort):
+        if not move_to_named_point_sync(self.rc, hook["before_engage"],'line', abort):
             self.rc.pause_auto_cycle()
             return Result.Error
+        if not move_to_named_point_sync(self.rc, hook["engage"], 'line', abort):
+            self.rc.pause_auto_cycle()
+            return Result.Error
+        if not move_to_named_point_sync(self.rc, hook["shelf_out"], 'line', abort):
+            self.rc.pause_auto_cycle()
+            return Result.Error
+        if not move_to_named_point_sync(self.rc, hook["engage_out"], 'line', abort):
+            self.rc.pause_auto_cycle()
+            return Result.Error
+        if not move_to_named_point_sync(self.rc, hook["retreat"], 'line', abort):
+            self.rc.pause_auto_cycle()
+            return Result.Error
+
 
         # commissioning
         # if not jog_until_di(self.rc, shelf_closed_di(shelf), # uncomment commissioning

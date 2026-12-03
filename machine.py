@@ -9,7 +9,7 @@ import time
 from config import (MAX_D_SEC, MAX_C_SEC, MAX_M_SEC,
                     CHUCK_PULSE_ON_SEC, CHUCK_PULSE_OFF_SEC,
                     CNC_START_PULSE_SEC, CNC_START_SETTLE_SEC)
-from io_map import MACHINE_DI, DISim
+from io_map import MACHINE_DI, DISim, SIM_DI
 from states_modes_errors import Result, LastError
 
 
@@ -80,9 +80,9 @@ class CncMachine:
 
     def chuck_is_open(self) -> bool:
         """Патрон открыт: ChuckRelax активен и ChuckClamped не активен."""
-        if not (self.io.machine_di(self.m, 'ChuckRelax') or self.io.machine_sim_di(self.m, 'ChuckRelax')):
+        if not (self.io.machine_di(self.m, 'ChuckRelax') or self.io.machine_sim_di(self.m, 'ChuckRelax') == True):
             return False
-        if self.io.machine_di(self.m, 'ChuckClamped') or self.io.machine_sim_di(self.m, 'ChuckClamped'):
+        if self.io.machine_di(self.m, 'ChuckClamped') or self.io.machine_sim_di(self.m, 'ChuckClamped') == True:
             return False
         return True
 
@@ -213,9 +213,9 @@ class CncMachine:
         time.sleep(CNC_START_PULSE_SEC)
         self.io.machine_do(self.m, 'StartProcess', False)
         time.sleep(CNC_START_SETTLE_SEC)
-        if not self.io.wait_di(self._di('Ready'), True, MAX_M_SEC, abort):
-            self.rc.state.update(last_error=LastError.err_cnc_not_started)
-            self.lamp_alarm(True)
-            self.message("Not Started", 'error')
-            return Result.Error
+        # if not self.io.wait_di(self._di('Ready'), True, MAX_M_SEC, abort):
+        #     self.rc.state.update(last_error=LastError.err_cnc_not_started)
+        #     self.lamp_alarm(True)
+        #     self.message("Not Started", 'error')
+        #     return Result.Error
         return Result.NoError

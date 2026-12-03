@@ -11,7 +11,7 @@ import time
 
 from config import IO_POLL_SEC
 from cycle_ops import CycleFlags, CycleOps
-from io_map import DIModbus
+from io_map import DIModbus, SIM_DI, MACHINE_DI_SIM
 from states_modes_errors import MachineState, Result, LastError
 
 
@@ -213,16 +213,19 @@ class AutoCycle(threading.Thread):
             return
 
         # Ожидание физической кнопки СТАРТ
-        if not self.rc.wait_mb_di(DIModbus.START_STOP,
+        print("Ожидание физической кнопки СТАРТ")
+        if (not self.rc.wait_mb_di(DIModbus.START_STOP,
                                   True,
                                   timeout=3600,
-                                  abort_event=self.abort):
+                                  abort_event=self.abort)):
+            print("Автоцикл: СТАРТ не подтверждён")
             self.rc.message("Автоцикл: СТАРТ не подтверждён", 'warning')
             return
         if self.abort.is_set():
             return
 
         self.running = True
+        print("auto_cycle running = True")
         self.set_cycle_state('running')
 
         # Не начинаем движение, пока не подтверждён выход из станка
@@ -232,6 +235,7 @@ class AutoCycle(threading.Thread):
             return
 
         # Сброс ошибок (только по активным станкам)
+        print("Сброс ошибок (только по активным станкам)")
         for m in active:
             self.ops.error_reset(m, self.flags, self.abort)
         if any(self.flags.m_state[m] == MachineState.Error for m in active):
@@ -240,25 +244,30 @@ class AutoCycle(threading.Thread):
             return
 
         # Проверка авто-режима дверей (Reallab Modbus, только активные)
+        print("Проверка авто-режима дверей (Reallab Modbus, только активные)")
         door_auto = {m: self.rc.machine_mb_di(m, 'DoorAuto') for m in active}
-        if not all(door_auto.values()):
-            self.rc.message("Двери не в автоматическом режиме", 'error')
-            self.request_stop()
-            return
 
-        self.ops.grippers[1].reset(self.abort)
-        self.ops.grippers[2].reset(self.abort)
+        # commissioning uncomment
+        # if not all(door_auto.values()):
+        #     self.rc.message("Двери не в автоматическом режиме", 'error')
+        #     self.request_stop()
+        #     return
+
+        # self.ops.grippers[1].reset(self.abort)
+        # self.ops.grippers[2].reset(self.abort)
 
         if not resume:
             self.flags.reset()
 
-        # Инициализация движения
-        if not self.ops.init_move(self.abort):
-            if not self.abort.is_set():
-                self.rc.message("Автоцикл: InitMove не выполнен", 'error')
-            return
-        if self.abort.is_set():
-            return
+        # commissioning uncomment
+        # # Инициализация движения
+        # print("Инициализация движения")
+        # if not self.ops.init_move(self.abort):
+        #     if not self.abort.is_set():
+        #         self.rc.message("Автоцикл: InitMove не выполнен", 'error')
+        #     return
+        # if self.abort.is_set():
+        #     return
 
         if resume:
             self.gui.info("Автоцикл: продолжение после ПАУЗЫ")
@@ -267,6 +276,7 @@ class AutoCycle(threading.Thread):
 
         # Внутренний цикл по станкам M1, M2
         try:
+            print("cycle_inner")
             self.cycle_inner(self.ops, self.flags)
         finally:
             stop_requested = self._control == 'stop'
@@ -284,22 +294,29 @@ class AutoCycle(threading.Thread):
 
     def cycle_inner(self, ops: CycleOps, flags: CycleFlags) -> None:
         active = self._active_machine_ids()
+        print(active)
         if not active:
             return
+
         while not self.abort.is_set() and not self.stop.is_set():
-            if (self.rc.get_modbus_di(DIModbus.C1_SensorOpened) or
-                    self.rc.get_modbus_di(DIModbus.C2_SensorOpened) or
-                    not self.rc.get_modbus_di(DIModbus.C1_SensorClosed) or
-                    not self.rc.get_modbus_di(DIModbus.C2_SensorClosed) or
-                    not self.rc.get_modbus_di(DIModbus.C_Sensor)):
+            if (self.rc.get_modbus_di(DIModbus.C1_SensorOpened or SIM_DI.C1_SensorOpened_SIM == True) or
+                    self.rc.get_modbus_di(DIModbus.C2_SensorOpened or SIM_DI.C1_SensorOpened_SIM) or
+                    not (self.rc.get_modbus_di(DIModbus.C1_SensorClosed) or SIM_DI.C1_SensorClosed_SIM == True) or
+                    not (self.rc.get_modbus_di(DIModbus.C2_SensorClosed) or SIM_DI.C2_SensorClosed_SIM == True) or
+                    not (self.rc.get_modbus_di(DIModbus.C_Sensor) or SIM_DI.C_Sensor_SIM == True)):
                 self.rc.message("Автоцикл: ОСТАНОВ. Тележка не зафиксирована", "error")
+                print("Автоцикл: ОСТАНОВ. Тележка не зафиксирована")
                 self.request_stop()
                 break
 
+            print("Физический СТОП: сигнал START/STOP сброшен (пауза с сохранением)")
             # Физический СТОП: сигнал START/STOP сброшен (пауза с сохранением)
-            if not self.rc.get_modbus_di(DIModbus.START_STOP):
+
+            # commissioning uncomment
+            if not self.rc.get_modbus_di(DIModbus.START_STOP) and SIM_DI.START_STOP_SIM == False:
                 self.rc.message("Автоцикл: ПАУЗА по кнопке", "warning")
                 self.abort.set()
+                print("Автоцикл: ПАУЗА по кнопке")
                 break
 
             pending_place = next(
@@ -316,16 +333,21 @@ class AutoCycle(threading.Thread):
                     break
 
             for m in active:
+                print('active', active)
                 self.sync_state()
+                print(f"machine_ready?, {m}")
                 if not self.machine_ready(m):
                     if flags.m_state[m] == MachineState.Error: # question?
                         self.rc.message(
                             f"Автоцикл: авария M{m}, движение остановлено",
                             'error')
+                        print(f"Автоцикл: авария M{m}, движение остановлено")
                         self.request_pause()
                         break
                     continue
+                print("process_machine")
                 self.process_machine(m, ops, flags)
+
                 if flags.m_state[m] == MachineState.Error:
                     self.rc.message(
                         f"Автоцикл: ошибка M{m}, движение остановлено",
@@ -370,9 +392,9 @@ class AutoCycle(threading.Thread):
             self.rc.message(f"M{m}: авария станка", 'error')
             self.set_error(m, self.flags)
             return False
-        if not (self.rc.machine_mb_di(m, 'DoorAuto') or self.rc.io.machine_sim_di(m, 'DoorAuto')):
+        if not self.rc.machine_mb_di(m, 'DoorAuto') and (not MACHINE_DI_SIM[m]['DoorAuto']): # == True
             return False
-        if not (self.rc.io.machine_di(m, 'Ready') or self.rc.io.machine_sim_di(m, 'Ready')):
+        if not self.rc.io.machine_di(m, 'Ready') and (not MACHINE_DI_SIM[m]['Ready']): # == True
             return False
         return True
 
@@ -380,6 +402,7 @@ class AutoCycle(threading.Thread):
         if not self._is_machine_active(m):
             return
         if flags.is_machine_load[m]:
+            print('Станок уже был в работе')
             # Станок уже был в работе
             if flags.machine_addr[m] is None:
                 self.set_error(m, flags)
@@ -389,30 +412,50 @@ class AutoCycle(threading.Thread):
                 if ops.pallet.next_raw_cell() is not None:
                     # Заготовка на текущей полке есть: берём её ДО выгрузки,
                     # чтобы после выгрузки сразу установить новую.
+
+                    # test commissioning
+                    # addr = ops.pallet.next_raw_cell()
+                    # print(f"M{m}: берем заготовку {addr} ({addr.global_index})")
+                    #
+                    # self.gui.info(f"M{m}: берем заготовку {addr} ({addr.global_index})")
+                    # if ops.pallet.depalletizing(addr, machine=m, abort=self.abort) != Result.NoError:
+                    #     return Result.Error
+
+                    # --------------------------------
+
+
+                    print('pick_workpiece', 1)
                     if ops.pick_workpiece(m, flags, self.abort) != Result.NoError:
                         self.set_error(m, flags)
                         return
                     if not flags.picked[m]:
                         self.set_error(m, flags)
                         return
+
                 else:
                     # На текущей полке заготовок нет. Сначала выгружаем и
                     # укладываем готовую деталь, иначе полку нельзя сменить.
+                    print('unload_part', 2)
                     if ops.unload_part(m, flags, self.abort) != Result.NoError:
                         self.set_error(m, flags)
                         return
+                    print('move_to_g_int', 3)
                     if not ops.move_to_g_int(m, self.abort):
                         self.set_error(m, flags)
                         return
+                    print('place_part_on_table', 4)
                     if ops.place_part_on_table(m, flags, self.abort) != Result.NoError:
                         self.set_error(m, flags)
                         return
+                    print('last_workpiece', 5)
                     if flags.last_workpiece[m]:
                         flags.m_state[m] = MachineState.Complete
                         return
+                    print('pick_workpiece', 6)
                     if ops.pick_workpiece(m, flags, self.abort) != Result.NoError:
                         self.set_error(m, flags)
                         return
+                    print('picked', 7)
                     if not flags.picked[m]:
                         if flags.last_workpiece[m]:
                             flags.m_state[m] = MachineState.Complete
@@ -420,15 +463,18 @@ class AutoCycle(threading.Thread):
                             # Ждём смену полки или возврат детали другого станка
                             flags.m_state[m] = MachineState.NotActive
                         return
+                    print('move_from_g_int', 8)
                     if not ops.move_from_g_int(m, self.abort):
                         self.set_error(m, flags)
                         return
+                    print('load_workpiece', 9)
                     if ops.load_workpiece(m, flags, self.abort) != Result.NoError:
                         self.set_error(m, flags)
                         return
                     flags.m_state[m] = MachineState.LoadWorkpiece
                     return
             else:
+                print('pick_addr', 10)
                 # Новая заготовка уже в гриппере 1 (продолжение после ПАУЗЫ)
                 if flags.pick_addr[m] is None:
                     self.set_error(m, flags)
@@ -436,18 +482,23 @@ class AutoCycle(threading.Thread):
 
             # Новая заготовка в гриппере 1: к станку, выгрузить готовую,
             # установить новую и уложить готовую на паллет.
+            print('move_from_g_int', 11)
             if not ops.move_from_g_int(m, self.abort):
                 self.set_error(m, flags)
                 return
+            print('unload_part', 12)
             if ops.unload_part(m, flags, self.abort) != Result.NoError:
                 self.set_error(m, flags)
                 return
+            print('unload_part', 13)
             if not ops.move_to_safe(m, self.abort):
                 self.set_error(m, flags)
                 return
+            print('load_workpiece', 14)
             if ops.load_workpiece(m, flags, self.abort) != Result.NoError:
                 self.set_error(m, flags)
                 return
+            print('load_workpiece', 15)
             if ops.place_part_on_table(m, flags, self.abort) != Result.NoError:
                 self.set_error(m, flags)
                 return
@@ -455,29 +506,41 @@ class AutoCycle(threading.Thread):
             return
 
         # Станок не был в работе
+        print('Станок не был в работе', 16)
         if flags.g1_is_empty and self.machine_ready(m) and flags.last_workpiece[m]:
             self.set_complete(m, flags)
             return
+
         if not flags.g1_is_empty:
+            print('Деталь уже взята для этого станка (продолжение после ПАУЗЫ)', 17)
             # Деталь уже взята для этого станка (продолжение после ПАУЗЫ)
             if flags.pick_addr[m] is None:
                 self.set_error(m, flags)
                 return
+
         else:
+            print('pick_workpiece', 18)
             if ops.pick_workpiece(m, flags, self.abort) != Result.NoError:
                 self.set_error(m, flags)
                 return
             if not flags.picked[m]:
                 if flags.last_workpiece[m]:
+                    print('set_complete', 19)
                     self.set_complete(m, flags)
                 else:
                     # Заготовок пока нет: не двигаемся к станку
                     flags.m_state[m] = MachineState.NotActive
                 return
 
+        print('move_to_common_point', 20)
+        if not ops.move_to_common_point(self.abort):
+            return Result.Error
+
+        print('move_from_g_int', 21)
         if not ops.move_from_g_int(m, self.abort):
             self.set_error(m, flags)
             return
+        print('load_workpiece', 22)
         if ops.load_workpiece(m, flags, self.abort) == Result.NoError:
             flags.m_state[m] = MachineState.LoadWorkpiece
         else:

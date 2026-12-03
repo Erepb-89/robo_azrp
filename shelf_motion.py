@@ -37,6 +37,23 @@ def move_linear_pose_sync(rc, tcp_pose, speed, accel, blend,
         return False
 
 
+def move_joint_pose_sync(rc, tcp_pose,
+                          abort_event=None) -> bool:
+    """перемещение к TCP-позе с ожиданием физической остановки."""
+    try:
+        rc.Robot.motion.joint.add_new_waypoint(tcp_pose=list(tcp_pose))
+        rc.Robot.motion.mode.set('move')
+    except Exception as e:
+        rc.message(f"Паллет: ошибка движения: {e}", 'error')
+        return False
+    try:
+        return rc.mc.wait_motion_stopped(abort_event=abort_event,
+                                         require_motion_start=True)
+    except Exception as e:
+        rc.message(f"Паллет: ожидание остановки: {e}", 'error')
+        return False
+
+
 def move_to_named_point_sync(rc, point_name, motion='line',
                              abort_event=None) -> bool:
     """Переход в именованную точку points.json с ожиданием остановки."""

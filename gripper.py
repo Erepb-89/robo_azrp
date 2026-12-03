@@ -47,8 +47,11 @@ class Gripper:
             self.rc.state.update(last_error=LastError.err_gripper_not_relaxed)
             self.rc.message(f"Гриппер {self.gripper} не разжался", 'error')
             return Result.Error
-        self.rc.state.update(gripper_cmd=False,
-                             **{f"gripper{self.gripper}_state": 200})
+
+        if self.gripper == 1:
+            self.rc.state.update(gripper1_cmd=False, **{f"gripper{self.gripper}_state": 200})
+        elif self.gripper == 2:
+            self.rc.state.update(gripper2_cmd=False, **{f"gripper{self.gripper}_state": 200})
         return Result.NoError
 
     def reset(self, abort=None) -> Result:

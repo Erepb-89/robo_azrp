@@ -69,10 +69,18 @@ class CycleOps:
                          2: CncMachine(2, rc, logger, blinker)}
         self.grippers = {1: Gripper(1, rc, logger),
                          2: Gripper(2, rc, logger)}
-        self.pallet = pallet or PalletManager(rc, logger)
         self.inside_machine = {1: False, 2: False}
         for m in (1, 2):
             self.machines[m].bind_ops(self)
+
+        params = self.rc.get_operation_parameters()
+        if params is not None:
+            self.shelf = params["shelf"]
+            self.row = (params["workpiece"] - 1) % 4
+            self.col = (params["workpiece"] - 1) // 4
+            print(self.shelf, self.row, self.col)
+
+        self.pallet = pallet or PalletManager(rc, logger, self.shelf)
 
     # ── траектории ───────────────────────────────────────────────────────────
 
@@ -104,10 +112,15 @@ class CycleOps:
 
     def init_move(self, abort=None) -> bool:
         """InitMove(): MoveTo(BGIntP011); MoveTo(BGIntP010)."""
+        self.rc.tool.set((0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
         if not self.require_outside():
             return False
         return self.rc.execute_trajectory_sync(
             self.traj('tBGIntP010_To_BGIntP011'), abort)
+
+    def move_to_common_point(self, abort=None) -> bool:
+        """MoveTo(BG1IntP010) — точка."""
+        return self.rc.move_to_point_sync(f"BG1IntP010", 'joint', abort)
 
     def move_from_g_int(self, m: int, abort=None) -> bool:
         """MoveFromGInt(M): LinTo(BG[M]P010); LinTo(BG[M]P020)."""
@@ -232,18 +245,27 @@ class CycleOps:
                 self.rc, "BG1IntP010",
                 'joint', abort):
             return Result.Error
+
+        self.pallet.gripper(1, False)
+        self.pallet.gripper(2, False)
+
         if self.pallet.prepare_for_pick(abort) != Result.NoError:
             return Result.Error
         if not move_to_named_point_sync(
                 self.rc, "BG1IntP010",
                 'joint', abort):
             return Result.Error
-        addr = self.pallet.next_raw_cell()
+        # addr = self.pallet.next_raw_cell() # commissioning
+
+        # addr = CellAddr(1, 0, 3) # commissioning
+        print('self.shelf, self.col, self.row', self.shelf, self.col, self.row)
+        addr = CellAddr(self.shelf, self.col, self.row) # commissioning
         if addr is None:
             if not self.pallet.has_raw_workpiece():
                 flags.last_workpiece[m] = True
             return Result.NoError
         self.gui.info(f"M{m}: берем заготовку {addr} ({addr.global_index})")
+        print(f"M{m}: берем заготовку {addr} ({addr.global_index})")
         if self.pallet.depalletizing(addr, machine=m, abort=abort) != Result.NoError:
             return Result.Error
         flags.pick_addr[m] = addr
@@ -252,6 +274,7 @@ class CycleOps:
         if not self.pallet.has_raw_workpiece():
             flags.last_workpiece[m] = True
         self.gui.info(f"M{m}: заготовка {addr} ({addr.global_index}) в G1")
+        print(f"M{m}: заготовка {addr} ({addr.global_index}) в G1")
         return Result.NoError
 
     def place_part_on_table(self, m: int, flags: CycleFlags,
@@ -291,15 +314,15 @@ class CycleOps:
         self.gui.info(f"M{m}: установка {addr} ({addr.global_index}) в станок")
         if self.machines[m].wait_for_door_open(abort) != Result.NoError:
             return Result.Error
-        if self.machines[m].wait_for_chuck_relax(1, False, abort) != Result.NoError:
-            return Result.Error
+        # if self.machines[m].wait_for_chuck_relax(1, False, abort) != Result.NoError: # commissioning
+        #     return Result.Error
         if self.machines[m].check_machine_state() != Result.NoError:
             return Result.Error
         if self.in_machine_g1(m, abort) != Result.NoError:
             return Result.Error
 
         # Разжатие гриппера 1 у патрона, установка флага
-        self.rc.io.gripper_do(1, False)
+        self.rc.io.gripper_do(1, True)
         flags.g1_is_empty = True
         if self.exit_machine(1, m, f"EG1M{m}P040", abort) != Result.NoError:
             return Result.Error
@@ -307,8 +330,8 @@ class CycleOps:
         #     return Result.Error
         if not self.move_to_safe(m, abort):
             return Result.Error
-        if self.machines[m].wait_for_door_close(abort) != Result.NoError:
-            return Result.Error
+        # if self.machines[m].wait_for_door_close(abort) != Result.NoError: # commissioning
+        #     return Result.Error
         if self.machines[m].start_cnc(abort) != Result.NoError:
             return Result.Error
         flags.machine_addr[m] = flags.pick_addr[m]
@@ -326,8 +349,9 @@ class CycleOps:
             return Result.Error
         self.gui.info(f"M{m}: выгрузка {flags.machine_addr[m]} ({flags.machine_addr[m].global_index})")
                       # self.cell_state_name(flags.machine_addr[m]))
-        if self.machines[m].wait_for_door_open(abort) != Result.NoError:
-            return Result.Error
+
+        # if self.machines[m].wait_for_door_open(abort) != Result.NoError:
+        #     return Result.Error
         if self.chuck_air_blast(m, abort) != Result.NoError: # После обдува можно не возвращаться на исходную, а сразу забрать деталь?
             return Result.Error
         if not self.move_to_safe(m, abort):
