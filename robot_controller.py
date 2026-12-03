@@ -536,8 +536,8 @@ class TelemetryMonitor:
 class RobotController:
     """Главный контроллер робота"""
 
-    def __init__(self, robot_ip: str, cmd_queue: Queue,
-                 logger, heartbeat_cb=None):
+    def __init__(self, robot_ip: str, cmd_queue: Queue, logger, heartbeat_cb=None,
+                 *, status_manager=None, journal_manager=None):
         self.koeff = 1  # speed coefficient
         self.log = logger
         self.gui_log = logger.getChild("gui")
@@ -552,10 +552,12 @@ class RobotController:
             self.Robot = create_robot_api(robot_ip, logger)
         except VersionError as e:
             self.log.critical(f"Robot API version mismatch: {e}")
+            self._register_api_init_error(status_manager, journal_manager)
             raise
         except Exception as e:
             self.log.critical(f"Robot API init failed: {e}")
             self.Robot = None
+            self._register_api_init_error(status_manager, journal_manager)
 
         # Компоненты
         self.state = StateManager()
@@ -573,7 +575,9 @@ class RobotController:
 
         self.ModbusRTUHandler = ModbusRTUManager(rc=self,
                                                  logger=self.log,
-                                                 heartbeat_cb=heartbeat_cb)
+                                                 heartbeat_cb=heartbeat_cb,
+                                                 status_manager=status_manager,
+                                                 journal_manager=journal_manager)
         self.ModbusRTUHandlerThread = threading.Thread(
             target=self.ModbusRTUHandler.run_sync_client,
             name="ModbusRTUHandlerThread", daemon=True)
@@ -608,6 +612,18 @@ class RobotController:
         self.led_state = LedStateController(
             self, self.Blinker, self.log, interval=LED_POLL_SEC)
         self.led_state.start()
+
+    def _register_api_init_error(self, status_manager, journal_manager):
+        if status_manager is None:
+            return
+
+        code = "E-001"
+        try:
+            if status_manager.activate_error(code) and journal_manager is not None:
+                title = status_manager.get_catalog()[code]["title"]
+                journal_manager.log_alert(code, title, severity="critical", source="robot_api")
+        except Exception:
+            self.log.exception("Не удалось зарегистрировать пользовательскую ошибку E-001")
 
     # ---------- Публичные методы (используемые извне) ----------
 

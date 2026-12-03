@@ -2,6 +2,8 @@ from pathlib import Path
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
+from system_status import SystemStatusManager
+
 from .ui_alert_dialog import Ui_AlertDialog
 from .ui_confirm_dialog import Ui_ConfirmDialog
 from .ui_login import Ui_LoginDialog
@@ -18,10 +20,11 @@ ALERT_TITLES = {
     "warning": "Предупреждение",
 }
 
-ALERT_RECOMMENDATIONS = {
-    ("error", "E-TEST"): "Тестовое сообщение об ошибке.",
-    ("warning", "W-TEST"): "Тестовое предупреждение.",
-}
+# AZRP: названия и рекомендации E-001/W-001 берём из SystemStatusManager.
+# ALERT_RECOMMENDATIONS = {
+#     ("error", "E-TEST"): "Тестовое сообщение об ошибке.",
+#     ("warning", "W-TEST"): "Тестовое предупреждение.",
+# }
 
 
 class PopupDialogs:
@@ -30,15 +33,27 @@ class PopupDialogs:
     @classmethod
     def show_alert(cls, severity, code, *, parent=None):
         """Вернуть QDialog.Accepted для «ОК» или QDialog.Rejected для «Стоп»."""
-        title = ALERT_TITLES.get(severity)
-        if title is None:
-            raise ValueError("Тип сообщения должен быть 'error' или 'warning'")
-
         code = str(code)
-        recommendations = ALERT_RECOMMENDATIONS.get(
-            (severity, code), "Для этого кода пока нет рекомендаций."
-        )
-        dialog = AlertDialog(severity, title, code, recommendations, cls._dialog_parent(parent))
+        entry = SystemStatusManager.get_catalog().get(code)
+        if entry is not None:
+            severity = entry["type"]
+            title = entry["title"]
+            recommendations = entry["recommendation"]
+        else:
+            # Сохраняем обычный диалог для вызовов с другими кодами.
+            title = ALERT_TITLES.get(severity)
+            if title is None:
+                raise ValueError("Тип сообщения должен быть 'error' или 'warning'")
+            # recommendations = ALERT_RECOMMENDATIONS.get(
+            #     (severity, code), "Для этого кода пока нет рекомендаций."
+            # )
+            recommendations = "Для этого кода пока нет рекомендаций."
+
+        dialog = AlertDialog(severity, title, code, recommendations or "", cls._dialog_parent(parent))
+        if recommendations is None:
+            dialog.ui.alertRecommendations.hide()
+        if entry is not None and entry["requires_acknowledgement"]:
+            dialog.ui.alertStopButton.hide()
         return cls._exec_dialog(dialog)
 
     @classmethod

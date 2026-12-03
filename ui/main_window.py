@@ -12,7 +12,8 @@ from .journal_window import JournalWindow
 from .popup_dialogs import PopupDialogs
 from .ui_main_window import Ui_MainWindow
 from commands import Command, CmdType
-from states_modes_errors import LastError, LAST_ERROR_RU
+# from states_modes_errors import LastError, LAST_ERROR_RU  # Старый вывод last_error.
+from states_modes_errors import LastError
 
 
 PARTS_PER_SHELF = 8
@@ -24,13 +25,24 @@ GUI_LOG_BATCH_SIZE = 100
 TEMPORARY_DIRECT_ENGINEER_ACCESS = True
 
 
-# Словарь цветов для ореола свечения вокруг лампочки
+# AZRP: прежние подписи и цвета заменены единой таблицей обычных статусов.
+# SYSTEM_STATUS_CONFIG = {
+#     "ready":   ("Готов", "green"),
+#     "running": ("В работе", "blue"),
+#     "paused":  ("Пауза", "yellow"),
+#     "manual":  ("Ручной режим", "yellow"),
+#     "error":   ("Ошибка", "red")
+# }
+
 SYSTEM_STATUS_CONFIG = {
-    "ready":   ("Готов", "green"),
-    "running": ("В работе", "blue"),
-    "paused":  ("Пауза", "yellow"),
-    "manual":  ("Ручной режим", "yellow"),
-    "error":   ("Ошибка", "red")
+    "ready": ("Ожидание команды «Старт»", "Готов", "green"),
+    "running": ("Выполняется рабочий цикл", "В работе", "green"),
+    "paused": ("Рабочий цикл на паузе", "Пауза", "yellow"),
+    "manual": ("Ручной режим", "Ручной режим", "yellow"),
+}
+STATUS_BY_OPERATION = {
+    operation: (title, color)
+    for operation, title, color in SYSTEM_STATUS_CONFIG.values()
 }
 
 CNC_STATUS_CONFIG = {
@@ -63,7 +75,7 @@ class MainOperWindow(QtWidgets.QMainWindow):
     _archive_finished = QtCore.pyqtSignal(object, str, bool)
 
     def __init__(self, robot_controller, cmd_queue, command_handler,
-                 heartbeat=None, cmd_log_queue=None, journal_manager=None):
+                 heartbeat=None, cmd_log_queue=None, journal_manager=None, *, status_manager):
         super().__init__()
         self.RobotController = robot_controller
         self.cmd_queue = cmd_queue
@@ -76,7 +88,11 @@ class MainOperWindow(QtWidgets.QMainWindow):
         # self._gui_log_buffer = deque(maxlen=GUI_LOG_BUFFER_SIZE)
         self._journal_manager = journal_manager
 
-        self._last_error_val = 0
+        self._last_error_val = 0  # Нужен только для прежнего обновления кнопок.
+        self._status_manager = status_manager
+        self._shown_error_code = None
+        self._shown_warning_codes = set()
+        self._status_popup_open = False
         self._last_cycle_state = None
         self._last_cnc_status: Dict[int, str] = {}
 
@@ -105,7 +121,11 @@ class MainOperWindow(QtWidgets.QMainWindow):
         self.ui.powerOffButton.clicked.connect(self.confirm_shutdown)
         self.init_table_controls()
 
-        self._idle_operation_text = self.ui.operationStatusLabel.text()
+        # self._idle_operation_text = self.ui.operationStatusLabel.text()
+        # Строка ожидания теперь задаётся в SYSTEM_STATUS_CONFIG.
+        operation_label = self.ui.operationStatusLabel
+        operation_label.setTextFormat(QtCore.Qt.PlainText)
+        operation_label.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
         self.ui.startButton.clicked.connect(self.start)
         self.ui.pauseButton.clicked.connect(self.pause_resume)
         self.ui.stopButton.clicked.connect(self.stop)
@@ -122,7 +142,10 @@ class MainOperWindow(QtWidgets.QMainWindow):
 
         self.set_cnc_status(1, "ready" if self.ui.cnc1CheckBox.isChecked() else "inactive")
         self.set_cnc_status(2, "ready" if self.ui.cnc2CheckBox.isChecked() else "inactive")
-        self._set_cycle_mode("ready")
+        # На запуске прежний режим настраивает кнопки. Публикуем его
+        # только после первого штатного обновления _update_cycle_panel().
+        self._set_cycle_mode("ready", publish_status=False)
+        self._render_system_status()
 
         # AZRP: окно оператора читает общую очередь при любой открытой странице.
         self._gui_log_timer = QtCore.QTimer(self)
@@ -133,6 +156,17 @@ class MainOperWindow(QtWidgets.QMainWindow):
         self.StatusTimer = QtCore.QTimer(self)
         self.StatusTimer.timeout.connect(self._update_status)
         self.StatusTimer.start(500)
+
+    def showEvent(self, event):
+        label = self.ui.operationStatusLabel
+        label.ensurePolished()
+        metrics = label.fontMetrics()
+        margins = label.contentsMargins()
+        label.setFixedHeight(
+            metrics.height() + metrics.lineSpacing()
+            + margins.top() + margins.bottom() + 2 * label.margin()
+        )
+        super().showEvent(event)
 
     def _drain_gui_log_queue(self) -> None:
         """Передаёт очередную порцию записей в уже созданное окно журнала."""
@@ -306,6 +340,7 @@ class MainOperWindow(QtWidgets.QMainWindow):
                 self.set_cnc_status(m, status)
                 self._last_cnc_status[m] = status
 
+        first_snapshot = self._last_cycle_state is None
         state_changed = cycle_state != self._last_cycle_state
         self._last_cycle_state = cycle_state
         if state_changed:
@@ -314,34 +349,84 @@ class MainOperWindow(QtWidgets.QMainWindow):
                 target_mode = "paused"
             if target_mode != self._cycle_mode:
                 self._set_cycle_mode(target_mode)
+            elif first_snapshot:
+                self.set_system_status(target_mode)
 
     def _update_status(self):
         """Периодически обновляет статусы окна по снимку состояния."""
         self._update_cycle_panel()
 
+        # AZRP: вывод пользовательских ошибок перенесён в SystemStatusManager
+        # и _render_system_status(). Прежний вывод last_error сохранён ниже.
+        # try:
+        #     state = self.RobotController.get_state_snapshot()
+        #     raw_err = getattr(state, 'last_error', 0)
+        #     if raw_err is not None:
+        #         err = raw_err if isinstance(raw_err, LastError) else LastError(raw_err)
+        #         err_val = err.value
+        #     else:
+        #         err = None
+        #         err_val = 0
+        #
+        #     if err_val != 0:
+        #         if err_val != self._last_error_val:
+        #             text, _ = LAST_ERROR_RU.get(err, (str(err), ""))
+        #             self.set_system_status("error")
+        #             self.ui.operationStatusLabel.setText(f"Ошибка: {text}")
+        #         self._last_error_val = err_val
+        #     elif self._last_error_val != 0:
+        #         self._last_error_val = 0
+        #         self._set_cycle_mode(self._cycle_mode)
+        # except Exception:
+        #     pass
+
+        # При снятии last_error прежний код обновлял и доступность кнопок.
+        # Сохраняем этот вызов без публикации пользовательского статуса.
         try:
             state = self.RobotController.get_state_snapshot()
-            raw_err = getattr(state, 'last_error', 0)
-            if raw_err is not None:
-                err = raw_err if isinstance(raw_err, LastError) else LastError(raw_err)
-                err_val = err.value
-            else:
-                err = None
-                err_val = 0
-
-            if err_val != 0:
-                if err_val != self._last_error_val:
-                    text, _ = LAST_ERROR_RU.get(err, (str(err), ""))
-                    self.set_system_status("error")
-                    self.ui.operationStatusLabel.setText(f"Ошибка: {text}")
-                self._last_error_val = err_val
-            elif self._last_error_val != 0:
-                self._last_error_val = 0
-                self._set_cycle_mode(self._cycle_mode)
+            raw_err = getattr(state, "last_error", 0)
+            err_val = 0 if raw_err is None else LastError(raw_err).value
+            error_cleared = self._last_error_val != 0 and err_val == 0
+            self._last_error_val = err_val
+            if error_cleared:
+                self._set_cycle_mode(self._cycle_mode, publish_status=False)
         except Exception:
             pass
 
         self._set_actual_speed()
+        snapshot = self._render_system_status()
+        self._show_next_status_popup(snapshot)
+
+    def _show_next_status_popup(self, snapshot):
+        # Раньше здесь показывалась только E-001. Теперь выбор и показ общего
+        # окна учитывают предупреждения и повторный вход во время exec().
+        # error = snapshot["active_error"]
+        # if error is not None and not snapshot["acknowledged"] and self._shown_error_code != error["code"]:
+        #     self._shown_error_code = error["code"]
+        #     result = PopupDialogs.show_alert(error["type"], error["code"], parent=self)
+        #     if result == QtWidgets.QDialog.Accepted:
+        #         self._status_manager.acknowledge()
+        if self._status_popup_open:
+            return
+
+        error = snapshot["active_error"]
+        if error is not None and not snapshot["acknowledged"] and self._shown_error_code != error["code"]:
+            entry = error
+            self._shown_error_code = entry["code"]
+        else:
+            entry = next((warning for warning in snapshot["active_warnings"]
+                          if warning["code"] not in self._shown_warning_codes), None)
+            if entry is None:
+                return
+            self._shown_warning_codes.add(entry["code"])
+
+        self._status_popup_open = True
+        try:
+            result = PopupDialogs.show_alert(entry["type"], entry["code"], parent=self)
+            if entry["type"] == "error" and result == QtWidgets.QDialog.Accepted:
+                self._status_manager.acknowledge()
+        finally:
+            self._status_popup_open = False
 
     # Управление доступностью элементов
     def set_operation_controls(self, enabled):
@@ -383,9 +468,30 @@ class MainOperWindow(QtWidgets.QMainWindow):
         indicator.update()
 
     def set_system_status(self, status: str):
-        text, state = SYSTEM_STATUS_CONFIG[status]
-        self.ui.systemStatusLabel.setText(text)
-        self.set_indicator(self.ui.systemStatusIndicator, state)
+        # AZRP: прямое оформление заменено снимком в _render_system_status().
+        # text, state = SYSTEM_STATUS_CONFIG[status]
+        # self.ui.systemStatusLabel.setText(text)
+        # self.set_indicator(self.ui.systemStatusIndicator, state)
+        self._status_manager.set_normal_status(SYSTEM_STATUS_CONFIG[status][0])
+        self._render_system_status()
+
+    def _render_system_status(self):
+        snapshot = self._status_manager.get_snapshot()
+        operation = snapshot["display_status"]
+        if snapshot["active_error"] is not None:
+            operation, title, color = f"Ошибка: {operation}", "Ошибка", "red"
+        else:
+            title, color = STATUS_BY_OPERATION.get(operation, ("Ожидание", "off"))
+
+        label = self.ui.operationStatusLabel
+        if label.text() != operation:
+            label.setText(operation)
+            label.setToolTip(operation)
+        self.ui.systemStatusLabel.setText(title)
+        indicator = self.ui.systemStatusIndicator
+        if indicator.property("state") != color or not indicator.property("indicator"):
+            self.set_indicator(indicator, color)
+        return snapshot
 
     def set_cnc_status(self, cnc_number, status):
         cnc_widgets = {
@@ -405,7 +511,7 @@ class MainOperWindow(QtWidgets.QMainWindow):
         style.polish(frame)
         frame.update()
 
-    def _set_cycle_mode(self, mode):
+    def _set_cycle_mode(self, mode, *, publish_status=True):
         self._cycle_mode = mode
         idle = mode == "ready"
         paused = mode == "paused"
@@ -423,12 +529,15 @@ class MainOperWindow(QtWidgets.QMainWindow):
         style.polish(pause_button)
         pause_button.update()
 
-        self.set_system_status(mode)
-        self.ui.operationStatusLabel.setText({
-            "ready": self._idle_operation_text,
-            "running": "Выполняется рабочий цикл",
-            "paused": "Рабочий цикл на паузе",
-        }[mode])
+        # AZRP: форматирование перенесено в _render_system_status().
+        # self.set_system_status(mode)
+        # self.ui.operationStatusLabel.setText({
+        #     "ready": self._idle_operation_text,
+        #     "running": "Выполняется рабочий цикл",
+        #     "paused": "Рабочий цикл на паузе",
+        # }[mode])
+        if publish_status:
+            self.set_system_status(mode)
         self.update_table_selection()
 
     def manipulator_command(self, cmd: Command):

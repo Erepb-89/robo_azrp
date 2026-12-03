@@ -15,6 +15,7 @@ from command_handler import CommandHandler
 # from utils import setup_logging  # Старые обработчики заменены JournalManager.
 from journal_manager import JournalManager
 from robot_controller import RobotController
+from system_status import SystemStatusManager
 from ui_form_wp_gen import MainWindow
 from commands import Command, CmdType
 from ui.main_window import MainOperWindow
@@ -43,10 +44,13 @@ class MainAppClass:
 
         self.cmd_queue = Queue(maxsize=1000)
 
+        self.system_status_manager = SystemStatusManager()
         self.RobotController = RobotController(ROBOT_IP,
                                                self.cmd_queue,
                                                self.logger,
-                                               heartbeat_cb=self.heartbit.beat)
+                                               heartbeat_cb=self.heartbit.beat,
+                                               status_manager=self.system_status_manager,
+                                               journal_manager=self.journal)
         self.ControllerThread = threading.Thread(
             target=self.RobotController.run,
             name="RobotControllerThread", daemon=True)
@@ -82,6 +86,8 @@ class MainAppClass:
         with open("ui/style.qss", "r", encoding="utf-8") as file:
             qss_styles = file.read()
 
+        # Менеджер создан до RobotController для регистрации ошибок запуска.
+        # self.system_status_manager = SystemStatusManager()
         self.OperForm = MainOperWindow(
             self.RobotController,
             self.cmd_queue,
@@ -89,6 +95,7 @@ class MainAppClass:
             heartbeat=self.heartbit,
             cmd_log_queue=self.gui_log_queue,
             journal_manager=self.journal,
+            status_manager=self.system_status_manager,
         )
 
         # Применяем стили ко всему приложению

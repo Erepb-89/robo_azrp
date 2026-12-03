@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 from collections import deque
 from datetime import datetime
 from io import BytesIO
@@ -13,6 +14,30 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 
 MOTION_LOGGER_NAME = "robopro.motion"
+_FIELD_SEPARATOR = " | "
+_FIELD_ESCAPES = {"\\": r"\\", "|": r"\|", "\n": r"\n", "\r": r"\r", "\t": r"\t"}
+_FIELD_UNESCAPES = {escape[1]: character for character, escape in _FIELD_ESCAPES.items()}
+_ESCAPE_PATTERN = re.compile(r"[\\|\n\r\t\ud800-\udfff]")
+_UNESCAPE_PATTERN = re.compile(r"\\(?:u([dD][89a-fA-F][0-9a-fA-F]{2})|(.))|[\\|\n\r\t]")
+
+
+def _escape_field(value):
+    # Одиночные суррогаты могут прийти из старого JSON или из имени файла.
+    # Пишем их как ASCII-последовательности, сохраняя корректный UTF-8.
+    return _ESCAPE_PATTERN.sub(
+        lambda match: _FIELD_ESCAPES.get(match[0]) or f"\\u{ord(match[0]):04x}", value,
+    )
+
+
+def _unescape_field(value):
+    def decode(match):
+        if match[1] is not None:
+            return chr(int(match[1], 16))
+        if match[2] in _FIELD_UNESCAPES:
+            return _FIELD_UNESCAPES[match[2]]
+        raise ValueError("Некорректное экранирование поля журнала")
+
+    return _UNESCAPE_PATTERN.sub(decode, value)
 
 
 def _technical_tab_level(source):
@@ -130,7 +155,8 @@ class JournalManager:
 
     def _write_record(self, record):
         timestamp = datetime.fromtimestamp(record.created).astimezone()
-        encoded_time = timestamp.isoformat(timespec="milliseconds")
+        # AZRP: формат даты для обоих файлов задаётся в _format_entry().
+        # encoded_time = timestamp.isoformat(timespec="milliseconds")
         text = self._message_formatter.format(record)
         kind = getattr(record, "journal_kind", "technical")
         entry = {
@@ -142,19 +168,29 @@ class JournalManager:
             "text": text,
         }
 
+        # AZRP: запись табличного формата и JSON заменена общим _format_entry().
+        # Прежние файлы по-прежнему читаются в _segment_entries().
         # Табуляция отмечает продолжение записи, включая строки traceback.
         # Поля потока и логгера в JSON допускают любые имена без неоднозначных разделителей.
-        header = "\t".join((
-            encoded_time, record.levelname, json.dumps(record.threadName, ensure_ascii=False),
-            json.dumps(record.name, ensure_ascii=False),
-        ))
-        message = text.replace("\r\n", "\n").replace("\r", r"\r").replace("\n", "\n\t")
-        self._write_line(self._technical_file, f"{header}\t{message}")
+        # header = "\t".join((
+        #     encoded_time, record.levelname, json.dumps(record.threadName, ensure_ascii=False),
+        #     json.dumps(record.name, ensure_ascii=False),
+        # ))
+        # message = text.replace("\r\n", "\n").replace("\r", r"\r").replace("\n", "\n\t")
+        # self._write_line(self._technical_file, f"{header}\t{message}")
+        #
+        # if kind in ("process", "alert"):
+        #     self._write_line(self._operator_file, json.dumps(
+        #         {**entry, "timestamp": encoded_time}, ensure_ascii=False,
+        #     ))
+
+        thread_name = record.threadName if record.threadName is not None else "-"
+        file_entry = {**entry, "thread": thread_name}
+        technical_entry = {**file_entry, "kind": "technical", "source": record.name}
+        self._write_line(self._technical_file, self._format_entry(technical_entry))
 
         if kind in ("process", "alert"):
-            self._write_line(self._operator_file, json.dumps(
-                {**entry, "timestamp": encoded_time}, ensure_ascii=False,
-            ))
+            self._write_line(self._operator_file, self._format_entry(file_entry))
             entry["logger_name"] = record.name
 
         # AZRP: _technical_tab_level() также пропускает DEBUG источника robopro.motion.
@@ -218,11 +254,19 @@ class JournalManager:
             (self.log_path, ("technical",)),
             (self.operator_log_path, ("process", "alert")),
         ):
+            technical = base == self.log_path
             for path in self._segments(base):
                 pending = {kind: deque(maxlen=limit - len(history[kind])) for kind in categories}
                 try:
                     with path.open("rb") as stream:
-                        for entry in self._segment_entries(stream, technical=base == self.log_path):
+                        for entry in self._segment_entries(stream, technical=technical):
+                            # AZRP: фильтр вкладки применяем здесь. Архив включает и
+                            # технические записи, которые не выводятся в интерфейсе.
+                            # pending[entry["kind"]].append(entry)
+                            if technical and (
+                                self._level_number(entry["level"]) < _technical_tab_level(entry["source"])
+                            ):
+                                continue
                             pending[entry["kind"]].append(entry)
                 except (OSError, ValueError, RecursionError):
                     # Отсутствующий файл штатно завершает цепочку. Ошибки чтения и
@@ -308,6 +352,91 @@ class JournalManager:
     def _reject_json_constant(value):
         raise ValueError(f"Недопустимая константа JSON: {value}")
 
+    # AZRP: чтение одного формата на ветку заменено общим разбором в
+    # _segment_entries(). Старые записи обрабатываются вместе с новыми.
+    # def _segment_entries(self, stream, *, technical):
+    #     lines = (raw.decode("utf-8").removesuffix("\n").removesuffix("\r") for raw in stream)
+    #     if technical:
+    #         yield from self._technical_entries(lines)
+    #         return
+    #
+    #     for line in lines:
+    #         entry = json.loads(line, parse_constant=self._reject_json_constant)
+    #         if not isinstance(entry, dict) or not all(
+    #             isinstance(entry.get(field), str)
+    #             for field in ("timestamp", "kind", "level", "source", "code", "text")
+    #         ):
+    #             raise ValueError("Некорректная структура операторской записи")
+    #         if entry["kind"] not in ("process", "alert"):
+    #             raise ValueError("Неизвестный тип операторской записи")
+    #         self._level_number(entry["level"])
+    #         entry["timestamp"] = self._validated_timestamp(entry["timestamp"])
+    #         yield entry
+    #
+    # def _technical_entries(self, lines):
+    #     entry = None
+    #     continuation = []
+    #     for line in lines:
+    #         if line.startswith("\t"):
+    #             if entry is None:
+    #                 raise ValueError("Продолжение технической записи без заголовка")
+    #             continuation.append(line[1:])
+    #             continue
+    #
+    #         if (
+    #             entry is not None
+    #             and self._level_number(entry["level"]) >= _technical_tab_level(entry["source"])
+    #         ):
+    #             entry["text"] = "\n".join((entry["text"], *continuation))
+    #             yield entry
+    #
+    #         stamp, level, thread, source, text = line.split("\t", 4)
+    #         logger_name = json.loads(source)
+    #         if not isinstance(logger_name, str) or not isinstance(json.loads(thread), str):
+    #             raise ValueError("Некорректное имя потока или логгера")
+    #         entry = {
+    #             "timestamp": self._validated_timestamp(stamp), "kind": "technical",
+    #             "level": level, "source": logger_name, "code": "", "text": text,
+    #         }
+    #         continuation = []
+    #
+    #     if (
+    #         entry is not None
+    #         and self._level_number(entry["level"]) >= _technical_tab_level(entry["source"])
+    #     ):
+    #         entry["text"] = "\n".join((entry["text"], *continuation))
+    #         yield entry
+
+    @staticmethod
+    def _format_entry(entry):
+        code = entry["code"]
+        escaped_code = r"\-" if code == "-" else _escape_field(code or "-")
+        return _FIELD_SEPARATOR.join((
+            entry["timestamp"].isoformat(sep=" ", timespec="milliseconds"),
+            _escape_field(entry["level"]), entry["kind"], escaped_code,
+            _escape_field(entry["source"]), _escape_field(entry["thread"]),
+            _escape_field(entry["text"]),
+        ))
+
+    def _parse_entry(self, line):
+        stamp, level, kind, code, source, thread, message = line.split(_FIELD_SEPARATOR, 6)
+        if stamp[10:11] != " ":
+            raise ValueError("Некорректное время записи")
+        level = _unescape_field(level)
+        self._level_number(level)
+        if code == "-":
+            code = ""
+        elif code == r"\-":
+            code = "-"
+        else:
+            code = _unescape_field(code)
+        return {
+            "timestamp": self._validated_timestamp(stamp.replace(" ", "T", 1)),
+            "kind": kind, "level": level, "code": code,
+            "source": _unescape_field(source), "thread": _unescape_field(thread),
+            "text": _unescape_field(message),
+        }
+
     def _segment_entries(self, stream, *, technical):
         lines = (raw.decode("utf-8").removesuffix("\n").removesuffix("\r") for raw in stream)
         if technical:
@@ -315,51 +444,67 @@ class JournalManager:
             return
 
         for line in lines:
-            entry = json.loads(line, parse_constant=self._reject_json_constant)
-            if not isinstance(entry, dict) or not all(
-                isinstance(entry.get(field), str)
-                for field in ("timestamp", "kind", "level", "source", "code", "text")
-            ):
-                raise ValueError("Некорректная структура операторской записи")
+            if line.lstrip().startswith("{"):
+                entry = self._legacy_operator_entry(line)
+            else:
+                entry = self._parse_entry(line)
             if entry["kind"] not in ("process", "alert"):
                 raise ValueError("Неизвестный тип операторской записи")
-            self._level_number(entry["level"])
-            entry["timestamp"] = self._validated_timestamp(entry["timestamp"])
             yield entry
 
+    def _legacy_operator_entry(self, line):
+        entry = json.loads(line, parse_constant=self._reject_json_constant)
+        if not isinstance(entry, dict) or not all(
+            isinstance(entry.get(field), str)
+            for field in ("timestamp", "kind", "level", "source", "code", "text")
+        ):
+            raise ValueError("Некорректная структура операторской записи")
+        self._level_number(entry["level"])
+        entry["timestamp"] = self._validated_timestamp(entry["timestamp"])
+        if not isinstance(entry.get("thread"), str):
+            entry["thread"] = "-"
+        return entry
+
     def _technical_entries(self, lines):
-        entry = None
+        legacy_entry = None
         continuation = []
         for line in lines:
             if line.startswith("\t"):
-                if entry is None:
+                if legacy_entry is None:
                     raise ValueError("Продолжение технической записи без заголовка")
                 continuation.append(line[1:])
                 continue
 
-            if (
-                entry is not None
-                and self._level_number(entry["level"]) >= _technical_tab_level(entry["source"])
-            ):
-                entry["text"] = "\n".join((entry["text"], *continuation))
+            if legacy_entry is not None:
+                legacy_entry["text"] = "\n".join((legacy_entry["text"], *continuation))
+                yield legacy_entry
+                legacy_entry = None
+                continuation.clear()
+
+            # В старом формате между датой и временем была T.
+            if line[10:11] == " ":
+                entry = self._parse_entry(line)
+                if entry["kind"] != "technical":
+                    raise ValueError("Неизвестный тип технической записи")
                 yield entry
+            else:
+                legacy_entry = self._legacy_technical_header(line)
 
-            stamp, level, thread, source, text = line.split("\t", 4)
-            logger_name = json.loads(source)
-            if not isinstance(logger_name, str) or not isinstance(json.loads(thread), str):
-                raise ValueError("Некорректное имя потока или логгера")
-            entry = {
-                "timestamp": self._validated_timestamp(stamp), "kind": "technical",
-                "level": level, "source": logger_name, "code": "", "text": text,
-            }
-            continuation = []
+        if legacy_entry is not None:
+            legacy_entry["text"] = "\n".join((legacy_entry["text"], *continuation))
+            yield legacy_entry
 
-        if (
-            entry is not None
-            and self._level_number(entry["level"]) >= _technical_tab_level(entry["source"])
-        ):
-            entry["text"] = "\n".join((entry["text"], *continuation))
-            yield entry
+    def _legacy_technical_header(self, line):
+        stamp, level, thread, source, text = line.split("\t", 4)
+        logger_name = json.loads(source)
+        thread_name = json.loads(thread)
+        if not isinstance(logger_name, str) or not isinstance(thread_name, str):
+            raise ValueError("Некорректное имя потока или логгера")
+        self._level_number(level)
+        return {
+            "timestamp": self._validated_timestamp(stamp), "kind": "technical",
+            "level": level, "source": logger_name, "thread": thread_name, "code": "", "text": text,
+        }
 
     def create_archive(self, *, with_status=False):
         """Снимает копию обеих веток под общим замком и сжимает её после освобождения."""
@@ -371,10 +516,11 @@ class JournalManager:
         branches = {}
         incomplete = False
         for name, (segments, snapshot_incomplete) in zip(("robopro.log", "operator.log"), snapshot):
+            technical = name == "robopro.log"
             valid = []
             for segment in segments:
                 try:
-                    for _ in self._segment_entries(BytesIO(segment), technical=name == "robopro.log"):
+                    for _ in self._segment_entries(BytesIO(segment), technical=technical):
                         pass
                 except (ValueError, RecursionError):
                     incomplete = True
@@ -395,13 +541,19 @@ class JournalManager:
                 # AZRP: вместо всех снятых файлов используем проверенную цепочку.
                 # for name, segments in zip(("robopro.log", "operator.log"), snapshot):
                 for name, segments in branches.items():
+                    technical = name == "robopro.log"
                     with archive.open(name, "w") as output:
                         # for segment in segments:
+                        # AZRP: вместо побайтового копирования приводим оба старых
+                        # формата к общему _format_entry() после проверки сегментов.
+                        # for segment in reversed(segments):
+                        #     if segment:
+                        #         output.write(segment)
+                        #         if not segment.endswith(b"\n"):
+                        #             output.write(b"\n")
                         for segment in reversed(segments):
-                            if segment:
-                                output.write(segment)
-                                if not segment.endswith(b"\n"):
-                                    output.write(b"\n")
+                            for entry in self._segment_entries(BytesIO(segment), technical=technical):
+                                output.write((self._format_entry(entry) + "\n").encode("utf-8"))
 
             with self._handler.lock:
                 if target.exists():
