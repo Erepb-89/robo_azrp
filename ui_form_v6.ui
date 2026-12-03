@@ -1111,6 +1111,11 @@
    <addaction name="btnMoveTo"/>
    <addaction name="btnPause"/>
    <addaction name="btnStopTop"/>
+   <addaction name="btnTCP1"/>
+   <addaction name="btnTCP2"/>
+   <addaction name="btnTCP3"/>
+   <addaction name="btnChuckOpen"/>
+   <addaction name="btnChuckClose"/>
   </widget>
   <action name="btnGripper1">
    <property name="checkable">
@@ -1146,6 +1151,43 @@
   <action name="btnStopTop">
    <property name="text">
     <string>■ СТОП</string>
+   </property>
+  </action>
+  <action name="btnTCP1">
+   <property name="text">
+    <string>ЦТИ1</string>
+   </property>
+  </action>
+  <action name="btnTCP2">
+   <property name="text">
+    <string>ЦТИ2</string>
+   </property>
+   <property name="toolTip">
+    <string>ЦТИ2</string>
+   </property>
+  </action>
+  <action name="btnTCP3">
+   <property name="text">
+    <string>ЦТИ3</string>
+   </property>
+   <property name="toolTip">
+    <string>ЦТИ3</string>
+   </property>
+  </action>
+  <action name="btnChuckOpen">
+   <property name="text">
+    <string>ЗажимО</string>
+   </property>
+   <property name="toolTip">
+    <string>Зажим М2 открыть</string>
+   </property>
+  </action>
+  <action name="btnChuckClose">
+   <property name="text">
+    <string>ЗажимЗ</string>
+   </property>
+   <property name="toolTip">
+    <string>Зажим М2 закрыть</string>
    </property>
   </action>
  </widget>

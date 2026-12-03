@@ -9,11 +9,12 @@ from pathlib import Path
 from typing import Dict, List, Optional
 from queue import Queue, Empty
 from auto_cycle import AutoCycle
+from API.coords import CoordinateSystem
 
 from API.source.ap_interface.io import IO
 from io_map import (DI, DO, MACHINE_DI, MACHINE_MB_DI, MACHINE_DO,
                     GRIPPER_DI, GRIPPER_DO,
-                    di_active, DIModbus, di_mb_active, MACHINE_DI_SIM, GRIPPER_DI_SIM)
+                    di_active, DIModbus, di_mb_active, MACHINE_DI_SIM, GRIPPER_DI_SIM, SIM_DI)
 from config import (POINTS_PATH, TRAJ_PATH, NUM_DIGITAL_IO, GRIPPER_1_DO_INDEX,
                     GRIPPER_2_DO_INDEX, EXECUTION, FINISHED, BLOCK, EXCEPTION,
                     EXEC_TRAJ, GRIPPER_CMD, GRIPPER_1_CMD, GRIPPER_2_CMD,
@@ -178,10 +179,12 @@ class DataManager:
 class MotionController:
     """Управление движением робота"""
 
-    def __init__(self, robot_api, data_manager, logger):
+    def __init__(self, robot_api, data_manager, logger, user_cs):
         self.robot = robot_api
         self.data = data_manager
         self.log = logger
+        self.user_cs = user_cs
+        # self.base = CoordinateSystem((0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
 
     @staticmethod
     def normalize_ratio(value) -> float:
@@ -212,7 +215,8 @@ class MotionController:
             speed=n_speed,
             accel=n_accel,
             blend=blend,
-            orientation_units='deg'
+            orientation_units='deg',
+            coordinate_system=self.user_cs
         )
 
     def add_waypoint_joint(self, angle_pose: List[float],
@@ -223,7 +227,8 @@ class MotionController:
             speed=speed,
             accel=accel,
             blend=blend,
-            units='deg'
+            units='deg',
+            coordinate_system=self.user_cs
         )
 
     def wait_motion_stopped(self,
@@ -545,6 +550,9 @@ class RobotController:
         self.cmd_queue = cmd_queue
         self.stop_event = threading.Event()
         self._heartbeat_cb = heartbeat_cb
+        self.params = {}
+        self._operation_parameters_lock = threading.Lock()
+        self._operation_parameters = None
         # self._msg_queue = msg_queue
 
         # Robot API (SIM при ROBOPRO_SIM=1)
@@ -565,7 +573,11 @@ class RobotController:
         self._active_machines_lock = threading.Lock()
         self.data = DataManager(POINTS_PATH, TRAJ_PATH, logger)
         # Раскомментить для отладки с манипулятором по месту Uncomment
-        self.mc = MotionController(self.Robot, self.data, logger)
+        self.base = CoordinateSystem((0.0, 0.0, 0.0, 0.0, 0.0, 0.0), orientation_units='deg')
+        # self.user_cs = self.base.rotate(drz=-2.0)
+        # print(self.user_cs.get("pose"))
+
+        self.mc = MotionController(self.Robot, self.data, logger, self.base)
         self.io = IOController(self.Robot, logger, NUM_DIGITAL_IO,
                                pause_di_index=PAUSE_DI_INDEX)
         self.telemetry = TelemetryMonitor(self.Robot, self.state, logger)
@@ -626,6 +638,16 @@ class RobotController:
             self.log.exception("Не удалось зарегистрировать пользовательскую ошибку E-001")
 
     # ---------- Публичные методы (используемые извне) ----------
+
+    def set_operation_parameters(self, params):
+        with self._operation_parameters_lock:
+            self._operation_parameters = params
+
+    def get_operation_parameters(self):
+        with self._operation_parameters_lock:
+            if self._operation_parameters is None:
+                return None
+            return dict(self._operation_parameters)
 
     def set_actual_speed(self, speed):
         self.koeff = float(speed / 100)
@@ -715,7 +737,9 @@ class RobotController:
             if abort_event is not None and abort_event.is_set():
                 self.log.info(f"wait_mb_di {mb_di.name}: aborted")
                 return False
-            if self.get_modbus_di(mb_di) == bool(value):
+            # print(mb_di.name)
+            # print(getattr(SIM_DI, f'{mb_di.name}_SIM'))
+            if self.get_modbus_di(mb_di) == bool(value) or getattr(SIM_DI, f'{mb_di.name}_SIM') == True:
                 return True
             if time.monotonic() >= deadline:
                 return False
@@ -1295,6 +1319,7 @@ class RobotController:
 
                 elif cmd.type == CmdType.START_SIMPLE_JOYSTICK:
                     self.start_simple_joystick(cmd.payload.get('coord_sys'))
+                    # self.start_simple_joystick(self.user_cs)
 
                 elif cmd.type == CmdType.MOTION_DONE:
                     self.handle_motion_done(cmd)

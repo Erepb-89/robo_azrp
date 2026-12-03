@@ -155,8 +155,15 @@ class DISim(NamedTuple):
     S1_Closed_SIM: bool = False
     S2_Closed_SIM: bool = False
     S3_Closed_SIM: bool = False
+    START_STOP_SIM: bool = False
     M1_DoorAuto_SIM : bool = False
     M2_DoorAuto_SIM : bool = False
+    Pause_Resume_SIM : bool = False
+    C1_SensorOpened_SIM : bool = False
+    C1_SensorClosed_SIM : bool = False
+    C2_SensorOpened_SIM : bool = False
+    C2_SensorClosed_SIM : bool = False
+    C_Sensor_SIM : bool = False
 
 SIM_DI = DISim
 
@@ -226,7 +233,7 @@ GRIPPER_DI_SIM: Dict[int, Dict[str, bool]] = {
 GRIPPER_DO: Dict[int, DO] = {1: DO.G1_Clamp, 2: DO.G2_Clamp}
 
 # Инверсные датчики (заполняется после прозвонки, логика не правится).
-DI_INVERT: frozenset = frozenset()
+DI_INVERT: frozenset = frozenset([])
 DI_MB_INVERT: frozenset = frozenset() # reallab
 
 IO_COUNT = 24

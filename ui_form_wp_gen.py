@@ -19,7 +19,8 @@ from config import (POINTS_PATH, TRAJ_PATH,
                     STOP_BTN_STYLE, POWER_OFF_BTN_STYLE,
                     POWER_OFF_ACTIVE_STYLE,
                     JOURNAL_COUNT, COMMON_BTN_STYLE,
-                    ACTIVATED_BTN_STYLE, LABEL_PADDING, GREEN_BTN_STYLE, MOVE_BTN_STYLE, GRIPPER_BTN_STYLE)
+                    ACTIVATED_BTN_STYLE, LABEL_PADDING, GREEN_BTN_STYLE, MOVE_BTN_STYLE, GRIPPER_BTN_STYLE,
+                    CHUCK_PULSE_ON_SEC)
 
 from ui_form import Ui_Form
 from utils import atomic_write_json
@@ -153,6 +154,11 @@ class MainWindow(QMainWindow):
         self.ui.btnMoveTo.triggered.connect(self.move_to_selected_point)
         self.ui.btnPause.triggered.connect(self.pause_drive)
         self.ui.btnStopTop.triggered.connect(self.stop_drive)
+        self.ui.btnTCP1.triggered.connect(self.set_tcp1)
+        self.ui.btnTCP2.triggered.connect(self.set_tcp2)
+        self.ui.btnTCP3.triggered.connect(self.set_tcp3)
+        self.ui.btnChuckOpen.triggered.connect(self.chuck2_open)
+        self.ui.btnChuckClose.triggered.connect(self.chuck2_close)
         self.speed = self.ui.speedEdit  # чтобы не ломать _set_actual_speed
 
         self.ui.mainToolBar.setStyleSheet("""
@@ -894,7 +900,7 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QtWidgets.QMessageBox.critical(None, "I/O error",
                                            f"Не удалось изменить состояние DO0: {e}")
-            self.ui.Gripper_1.setChecked(False)
+            self.ui.btnGripper1.setChecked(False)
 
     def manipulator_gripper2_control(self, clamp: bool) -> None:
         try:
@@ -903,7 +909,7 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QtWidgets.QMessageBox.critical(None, "I/O error",
                                            f"Не удалось изменить состояние DO1: {e}")
-            self.ui.Gripper_2.setChecked(False)
+            self.ui.btnGripper2.setChecked(False)
 
     def manipulator_free_drive(self, activate: bool) -> None:  # 2025_09_29
         try:
@@ -1088,3 +1094,30 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QtWidgets.QMessageBox.critical(None, "Error",
                                            f"Failed to start simple joystick: {e}")
+
+    def set_tcp1(self):
+        try:
+            self.RobotController.Robot.tool.set((0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+        except Exception as e:
+            print(e)
+
+    def set_tcp2(self):
+        try:
+            self.RobotController.Robot.tool.set((-22.8, 175.1, 150.5, 0.0, 0.0, 0.0))
+        except Exception as e:
+            print(e)
+
+    def set_tcp3(self):
+        self.RobotController.Robot.tool.set((-22.8, 175.1, 150.5, 0.0, 0.0, 0.0))
+
+    def _pulse_machine_do(self, machine: int, role: str) -> None:
+        io = self.RobotController.io
+        io.machine_do(machine, role, True)
+        QtCore.QTimer.singleShot(int(CHUCK_PULSE_ON_SEC * 1000),
+                                 lambda: io.machine_do(machine, role, False))
+
+    def chuck2_open(self):
+        self._pulse_machine_do(2, 'ChuckOpen')
+
+    def chuck2_close(self):
+        self._pulse_machine_do(2, 'ChuckClose')
